@@ -8,6 +8,7 @@ from fastapi.templating import Jinja2Templates
 import httpx
 
 from ..core.config import settings
+from ..audit import set_audit_action
 from .dependencies import create_session_cookie, validate_login_credentials
 
 logger = logging.getLogger(__name__)
@@ -56,7 +57,24 @@ async def oauth2_login_redirect(provider: str, request: Request):
     """Redirect to auth server for OAuth2 login"""
     try:
         # Build redirect URL to auth server - use external URL for browser redirects
-        registry_url = str(request.base_url).rstrip('/')
+        # When behind CloudFront, request.base_url may have wrong scheme/host
+        # Check CloudFront and X-Forwarded headers to build correct URL
+        host = request.headers.get("host", "")
+        cloudfront_proto = request.headers.get("x-cloudfront-forwarded-proto", "")
+        x_forwarded_proto = request.headers.get("x-forwarded-proto", "")
+        
+        # Determine scheme - prefer CloudFront header, then X-Forwarded-Proto
+        if cloudfront_proto.lower() == "https" or x_forwarded_proto.lower() == "https":
+            scheme = "https"
+        else:
+            scheme = request.url.scheme
+        
+        # Build registry URL from headers (more reliable behind proxies)
+        if host:
+            registry_url = f"{scheme}://{host}"
+        else:
+            registry_url = str(request.base_url).rstrip('/')
+        
         auth_external_url = settings.auth_server_external_url
         auth_url = f"{auth_external_url}/oauth2/login/{provider}?redirect_uri={registry_url}/"
         logger.info(f"request.base_url: {request.base_url}, registry_url: {registry_url}, auth_external_url: {auth_external_url}, auth_url: {auth_url}")
@@ -127,6 +145,9 @@ async def login_submit(
     is_api_call = "application/json" in accept_header
     
     if validate_login_credentials(username, password):
+        # Set audit action for successful login
+        set_audit_action(request, "login", "auth", description=f"User {username} logged in successfully")
+        
         session_data = create_session_cookie(username)
         
         if is_api_call:
@@ -136,16 +157,31 @@ async def login_submit(
             # Traditional redirect response
             response = RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
         
-        response.set_cookie(
-            key=settings.session_cookie_name,
-            value=session_data,
-            max_age=settings.session_max_age_seconds,
-            httponly=True,
-            samesite="lax",
-        )
+        # Security Note: This implementation uses domain cookies for single-tenant deployments
+        # where cross-subdomain authentication is required (e.g., auth.domain.com and registry.domain.com).
+        # For multi-tenant SaaS deployments with tenant-based subdomains, do NOT use domain cookies
+        # as they would allow cross-tenant session sharing. Consider alternative authentication methods
+        # such as token-based auth or separate auth domains per tenant.
+        cookie_params = {
+            "key": settings.session_cookie_name,
+            "value": session_data,
+            "max_age": settings.session_max_age_seconds,
+            "httponly": True,  # Prevents JavaScript access (XSS protection)
+            "samesite": "lax",  # CSRF protection
+            "secure": settings.session_cookie_secure,  # Only transmit over HTTPS when True
+            "path": "/",  # Explicit path for clarity
+        }
+
+        # Add domain attribute if configured for cross-subdomain cookie sharing
+        if settings.session_cookie_domain:
+            cookie_params["domain"] = settings.session_cookie_domain
+
+        response.set_cookie(**cookie_params)
         logger.info(f"User '{username}' logged in successfully.")
         return response
     else:
+        # Set audit action for failed login
+        set_audit_action(request, "login_failed", "auth", description=f"Login failed for user {username}")
         logger.info(f"Login failed for user '{username}'.")
         
         if is_api_call:
@@ -170,6 +206,9 @@ async def logout_handler(
     session: Annotated[str | None, Cookie(alias=settings.session_cookie_name)] = None
 ):
     """Shared logout logic for both GET and POST requests"""
+    # Set audit action for logout
+    set_audit_action(request, "logout", "auth", description="User logged out")
+    
     try:
         # Check if user was logged in via OAuth2
         provider = None
@@ -195,8 +234,15 @@ async def logout_handler(
             auth_external_url = settings.auth_server_external_url
             
             # Build redirect URI based on current host
+            # Check CloudFront header first, then x-forwarded-proto, then request scheme
             host = request.headers.get("host", "localhost:7860")
-            scheme = "https" if request.headers.get("x-forwarded-proto") == "https" or request.url.scheme == "https" else "http"
+            cloudfront_proto = request.headers.get("x-cloudfront-forwarded-proto", "")
+            x_forwarded_proto = request.headers.get("x-forwarded-proto", "")
+            
+            if cloudfront_proto.lower() == "https" or x_forwarded_proto.lower() == "https" or request.url.scheme == "https":
+                scheme = "https"
+            else:
+                scheme = "http"
             
             # Handle localhost specially to ensure correct port
             if "localhost" in host and ":" not in host:

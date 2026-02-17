@@ -1,12 +1,75 @@
 version: '3.8'
 
+# DocumentDB Initialization:
+# For AWS DocumentDB Elastic Cluster setup, run the initialization script:
+#   export DOCUMENTDB_HOST=your-cluster.docdb.amazonaws.com
+#   export DOCUMENTDB_USERNAME=admin
+#   export DOCUMENTDB_PASSWORD=yourpassword
+#   ./scripts/init-documentdb.sh
+#
+# Then set STORAGE_BACKEND=documentdb in your environment and restart services.
+# Note: DocumentDB is a managed AWS service and runs outside of Docker.
+
 services:
+  # MongoDB Community Edition 8.2 (alternative to DocumentDB for local development)
+  # Vector search is implemented in application code (see search_repository.py)
+  # Running without authentication for local development simplicity
+  mongodb:
+    image: mongo:8.2
+    container_name: mcp-mongodb
+    command: mongod --replSet rs0 --bind_ip 127.0.0.1,mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb-data:/data/db
+      - mongodb-config:/data/configdb
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 60s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  # MongoDB initialization (creates replica set, indexes, and loads admin scope)
+  mongodb-init:
+    image: python:3.11-slim
+    container_name: mcp-mongodb-init
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    environment:
+      - DOCUMENTDB_HOST=mongodb
+      - DOCUMENTDB_PORT=27017
+      - DOCUMENTDB_DATABASE=${DOCUMENTDB_DATABASE:-mcp_registry}
+      - DOCUMENTDB_USERNAME=${DOCUMENTDB_USERNAME:-}
+      - DOCUMENTDB_PASSWORD=${DOCUMENTDB_PASSWORD:-}
+      - DOCUMENTDB_NAMESPACE=${DOCUMENTDB_NAMESPACE:-default}
+    volumes:
+      - ./scripts/init-mongodb-ce.py:/app/scripts/init-mongodb-ce.py:ro
+      - ./scripts/registry-admins.json:/app/scripts/registry-admins.json:ro
+      - ./scripts/mcp-registry-admin.json:/app/scripts/mcp-registry-admin.json:ro
+      - ./scripts/mcp-servers-unrestricted-read.json:/app/scripts/mcp-servers-unrestricted-read.json:ro
+      - ./scripts/mcp-servers-unrestricted-execute.json:/app/scripts/mcp-servers-unrestricted-execute.json:ro
+    command: >
+      sh -c "
+      pip install --quiet motor pymongo &&
+      python /app/scripts/init-mongodb-ce.py
+      "
+    restart: "no"
+
   # Registry service (includes nginx, SSL, FAISS, models)
   registry:
     build:
       context: .
       dockerfile: docker/Dockerfile.registry
+      args:
+        BUILD_VERSION: ${BUILD_VERSION:-1.0.0}
     environment:
+      # Deployment Mode Configuration
+      - DEPLOYMENT_MODE=${DEPLOYMENT_MODE:-with-gateway}
+      - REGISTRY_MODE=${REGISTRY_MODE:-full}
+      - GATEWAY_ADDITIONAL_SERVER_NAMES=${GATEWAY_ADDITIONAL_SERVER_NAMES:-}
       - SECRET_KEY=${SECRET_KEY}
       - ADMIN_USER=${ADMIN_USER:-admin}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD}
@@ -14,9 +77,14 @@ services:
       - AUTH_SERVER_EXTERNAL_URL=${AUTH_SERVER_EXTERNAL_URL}
       - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID}
       - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET}
+      - GITHUB_ENABLED=${GITHUB_ENABLED:-false}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
+      - GOOGLE_ENABLED=${GOOGLE_ENABLED:-false}
       - COGNITO_CLIENT_ID=${COGNITO_CLIENT_ID}
       - COGNITO_CLIENT_SECRET=${COGNITO_CLIENT_SECRET}
       - COGNITO_USER_POOL_ID=${COGNITO_USER_POOL_ID}
+      - COGNITO_ENABLED=${COGNITO_ENABLED:-false}
       - AWS_REGION=${AWS_REGION:-us-east-1}
       - HEALTH_CHECK_INTERVAL_SECONDS=${HEALTH_CHECK_INTERVAL_SECONDS:-30}
       - SRE_GATEWAY_AUTH_TOKEN=${SRE_GATEWAY_AUTH_TOKEN}
@@ -36,10 +104,50 @@ services:
       - KEYCLOAK_ADMIN_PASSWORD=${KEYCLOAK_ADMIN_PASSWORD}
       - KEYCLOAK_M2M_CLIENT_ID=${KEYCLOAK_M2M_CLIENT_ID}
       - KEYCLOAK_M2M_CLIENT_SECRET=${KEYCLOAK_M2M_CLIENT_SECRET}
+      # Entra ID configuration
+      - ENTRA_TENANT_ID=${ENTRA_TENANT_ID}
+      - ENTRA_CLIENT_ID=${ENTRA_CLIENT_ID}
+      - ENTRA_CLIENT_SECRET=${ENTRA_CLIENT_SECRET}
+      - ENTRA_ENABLED=${ENTRA_ENABLED:-false}
       # External Registry Configuration
       - EXTERNAL_REGISTRY_TAGS=${EXTERNAL_REGISTRY_TAGS:-anthropic-registry,workday-asor}
       - ASOR_ACCESS_TOKEN=${ASOR_ACCESS_TOKEN}
       - ASOR_CLIENT_CREDENTIALS=${ASOR_CLIENT_CREDENTIALS}
+      # Security Scanning Configuration
+      - SECURITY_SCAN_ENABLED=${SECURITY_SCAN_ENABLED:-true}
+      - SECURITY_SCAN_ON_REGISTRATION=${SECURITY_SCAN_ON_REGISTRATION:-true}
+      - SECURITY_BLOCK_UNSAFE_SERVERS=${SECURITY_BLOCK_UNSAFE_SERVERS:-true}
+      - SECURITY_ANALYZERS=${SECURITY_ANALYZERS:-yara}
+      - SECURITY_SCAN_TIMEOUT=${SECURITY_SCAN_TIMEOUT:-60}
+      - SECURITY_ADD_PENDING_TAG=${SECURITY_ADD_PENDING_TAG:-true}
+      - MCP_SCANNER_LLM_API_KEY=${MCP_SCANNER_LLM_API_KEY}
+      # Storage Backend Configuration
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-file}
+      # DocumentDB/MongoDB Configuration (when STORAGE_BACKEND=documentdb)
+      - DOCUMENTDB_HOST=${DOCUMENTDB_HOST:-mongodb}
+      - DOCUMENTDB_PORT=${DOCUMENTDB_PORT:-27017}
+      - DOCUMENTDB_USERNAME=${DOCUMENTDB_USERNAME}
+      - DOCUMENTDB_PASSWORD=${DOCUMENTDB_PASSWORD}
+      - DOCUMENTDB_DATABASE=${DOCUMENTDB_DATABASE:-mcp_registry}
+      - DOCUMENTDB_NAMESPACE=${DOCUMENTDB_NAMESPACE:-default}
+      - DOCUMENTDB_USE_TLS=${DOCUMENTDB_USE_TLS:-false}
+      - DOCUMENTDB_TLS_CA_FILE=${DOCUMENTDB_TLS_CA_FILE:-}
+      - DOCUMENTDB_USE_IAM=${DOCUMENTDB_USE_IAM:-false}
+      - DOCUMENTDB_REPLICA_SET=${DOCUMENTDB_REPLICA_SET:-rs0}
+      - DOCUMENTDB_READ_PREFERENCE=${DOCUMENTDB_READ_PREFERENCE:-secondaryPreferred}
+      # Embeddings Configuration
+      - EMBEDDINGS_PROVIDER=${EMBEDDINGS_PROVIDER:-sentence-transformers}
+      - EMBEDDINGS_MODEL_NAME=${EMBEDDINGS_MODEL_NAME:-all-MiniLM-L6-v2}
+      - EMBEDDINGS_MODEL_DIMENSIONS=${EMBEDDINGS_MODEL_DIMENSIONS:-384}
+      - EMBEDDINGS_API_KEY=${EMBEDDINGS_API_KEY}
+      - EMBEDDINGS_API_BASE=${EMBEDDINGS_API_BASE}
+      - EMBEDDINGS_AWS_REGION=${EMBEDDINGS_AWS_REGION:-us-east-1}
+      # Federation Peer Sync Configuration
+      - FEDERATION_TOKEN_ENDPOINT=${FEDERATION_TOKEN_ENDPOINT}
+      - FEDERATION_CLIENT_ID=${FEDERATION_CLIENT_ID}
+      - FEDERATION_CLIENT_SECRET=${FEDERATION_CLIENT_SECRET}
+      # Federation Token Encryption (for encrypting federation_token before storage)
+      - FEDERATION_ENCRYPTION_KEY=${FEDERATION_ENCRYPTION_KEY:-}
     ports:
       - "80:80"
       - "443:443"
@@ -49,12 +157,18 @@ services:
       - ${HOME}/mcp-gateway/agents:/app/registry/agents
       - ${HOME}/mcp-gateway/models:/app/registry/models
       - ${HOME}/mcp-gateway/logs:/app/logs
+      - ${HOME}/mcp-gateway/security_scans:/app/security_scans
       - ${HOME}/mcp-gateway/auth_server/scopes.yml:/app/auth_server/scopes.yml
       - ${HOME}/mcp-gateway/federation.json:/app/config/federation.json
       - ${HOME}/mcp-gateway/ssl:/etc/ssl:ro
+      - ${HOME}/.aws:/root/.aws:ro
     depends_on:
-      - auth-server
-      - metrics-service
+      auth-server:
+        condition: service_started
+      metrics-service:
+        condition: service_healthy
+      mongodb-init:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   # Metrics Collection Service
@@ -101,19 +215,22 @@ services:
       - ADMIN_PASSWORD=${ADMIN_PASSWORD}
       - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID}
       - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET}
+      - GITHUB_ENABLED=${GITHUB_ENABLED:-false}
       - COGNITO_CLIENT_ID=${COGNITO_CLIENT_ID}
       - COGNITO_CLIENT_SECRET=${COGNITO_CLIENT_SECRET}
       - COGNITO_USER_POOL_ID=${COGNITO_USER_POOL_ID}
       - COGNITO_DOMAIN=${COGNITO_DOMAIN:-auto}
+      - COGNITO_ENABLED=${COGNITO_ENABLED:-false}
       - AWS_REGION=${AWS_REGION:-us-east-1}
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
+      - GOOGLE_ENABLED=${GOOGLE_ENABLED:-false}
       # Metrics configuration
       - METRICS_SERVICE_URL=http://metrics-service:8890
       - METRICS_API_KEY=${METRICS_API_KEY_AUTH_SERVER}
       # Keycloak configuration
       - AUTH_PROVIDER=${AUTH_PROVIDER:-cognito}  # 'cognito' or 'keycloak'
-      - KEYCLOAK_ENABLED=${KEYCLOAK_ENABLED:-false}
+      - KEYCLOAK_ENABLED=${KEYCLOAK_ENABLED:-true}  # Enable Keycloak by default
       - KEYCLOAK_URL=${KEYCLOAK_URL:-http://keycloak:8080}
       - KEYCLOAK_EXTERNAL_URL=${KEYCLOAK_EXTERNAL_URL:-http://localhost:8080}
       - KEYCLOAK_REALM=${KEYCLOAK_REALM:-mcp-gateway}
@@ -126,18 +243,45 @@ services:
       - ENTRA_CLIENT_ID=${ENTRA_CLIENT_ID}
       - ENTRA_CLIENT_SECRET=${ENTRA_CLIENT_SECRET}
       - ENTRA_ENABLED=${ENTRA_ENABLED:-false}
+      # Storage Backend Configuration
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-file}
+      # DocumentDB/MongoDB Configuration (when STORAGE_BACKEND=documentdb or mongodb-ce)
+      - DOCUMENTDB_HOST=${DOCUMENTDB_HOST:-mongodb}
+      - DOCUMENTDB_PORT=${DOCUMENTDB_PORT:-27017}
+      - DOCUMENTDB_USERNAME=${DOCUMENTDB_USERNAME}
+      - DOCUMENTDB_PASSWORD=${DOCUMENTDB_PASSWORD}
+      - DOCUMENTDB_DATABASE=${DOCUMENTDB_DATABASE:-mcp_registry}
+      - DOCUMENTDB_NAMESPACE=${DOCUMENTDB_NAMESPACE:-default}
+      - DOCUMENTDB_USE_TLS=${DOCUMENTDB_USE_TLS:-false}
+      - DOCUMENTDB_TLS_CA_FILE=${DOCUMENTDB_TLS_CA_FILE}
+      - DOCUMENTDB_USE_IAM=${DOCUMENTDB_USE_IAM:-false}
+      - DOCUMENTDB_REPLICA_SET=${DOCUMENTDB_REPLICA_SET:-rs0}
+      - DOCUMENTDB_READ_PREFERENCE=${DOCUMENTDB_READ_PREFERENCE:-secondaryPreferred}
+      # Registry API static token auth (IdP-independent access)
+      - REGISTRY_STATIC_TOKEN_AUTH_ENABLED=${REGISTRY_STATIC_TOKEN_AUTH_ENABLED:-false}
+      - REGISTRY_API_TOKEN=${REGISTRY_API_TOKEN:-}
+      # Federation static token auth (scoped access for peer registries)
+      - FEDERATION_STATIC_TOKEN_AUTH_ENABLED=${FEDERATION_STATIC_TOKEN_AUTH_ENABLED:-false}
+      - FEDERATION_STATIC_TOKEN=${FEDERATION_STATIC_TOKEN:-}
     ports:
       - "8888:8888"
     volumes:
       - ${HOME}/mcp-gateway/logs:/app/logs
-      - ${HOME}/mcp-gateway/auth_server/scopes.yml:/app/scopes.yml
+      # - ${HOME}/mcp-gateway/auth_server/scopes.yml:/app/scopes.yml
+    depends_on:
+      metrics-service:
+        condition: service_healthy
+      mongodb-init:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   # Current Time MCP Server
   currenttime-server:
     build:
-      context: servers/currenttime
-      dockerfile: ../../docker/Dockerfile.mcp-server
+      context: .
+      dockerfile: docker/Dockerfile.mcp-server-light
+      args:
+        SERVER_DIR: servers/currenttime
     environment:
       - PORT=8000
       - MCP_TRANSPORT=streamable-http
@@ -148,8 +292,10 @@ services:
   # Financial Info MCP Server
   fininfo-server:
     build:
-      context: servers/fininfo
-      dockerfile: ../../docker/Dockerfile.mcp-server
+      context: .
+      dockerfile: docker/Dockerfile.mcp-server-light
+      args:
+        SERVER_DIR: servers/fininfo
     environment:
       - PORT=8001
       - SECRET_KEY=${SECRET_KEY}
@@ -162,8 +308,10 @@ services:
   # MCP Gateway Server
   mcpgw-server:
     build:
-      context: servers/mcpgw
-      dockerfile: ../../docker/Dockerfile.mcp-server
+      context: .
+      dockerfile: docker/Dockerfile.mcp-server
+      args:
+        SERVER_DIR: servers/mcpgw
     environment:
       - PORT=8003
       - REGISTRY_BASE_URL=http://registry:7860
@@ -182,27 +330,14 @@ services:
   # Real Server Fake Tools MCP Server
   realserverfaketools-server:
     build:
-      context: servers/realserverfaketools
-      dockerfile: ../../docker/Dockerfile.mcp-server
+      context: .
+      dockerfile: docker/Dockerfile.mcp-server-light
+      args:
+        SERVER_DIR: servers/realserverfaketools
     environment:
       - PORT=8002
     ports:
       - "8002:8002"
-    restart: unless-stopped
-
-
-  # Atlassian MCP Server
-  atlassian-server:
-    image: ghcr.io/sooperset/mcp-atlassian:latest
-    environment:
-      - ATLASSIAN_OAUTH_ENABLE=true
-      - MCP_VERY_VERBOSE=true
-      - MCP_LOGGING_STDOUT=true
-    ports:
-      - "8005:8005"
-    volumes:
-      - $HOME/.mcp-atlassian:/home/app/.mcp-atlassian
-    command: --transport streamable-http --port 8005
     restart: unless-stopped
 
   # SQLite container for metrics database
@@ -321,3 +456,5 @@ volumes:
   metrics-db-data:
   prometheus-data:
   grafana-data:
+  mongodb-data:
+  mongodb-config:

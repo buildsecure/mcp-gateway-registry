@@ -15,7 +15,7 @@ providers:
     groups_claim: "groups"
     email_claim: "email"
     name_claim: "name"
-    enabled: true
+    enabled: "${KEYCLOAK_ENABLED}"
 
   cognito:
     display_name: "AWS Cognito"
@@ -34,7 +34,7 @@ providers:
     groups_claim: "cognito:groups"
     email_claim: "email"
     name_claim: "name"
-    enabled: false
+    enabled: "${COGNITO_ENABLED}"
 
   entra:
     display_name: "Microsoft Entra ID"
@@ -44,7 +44,9 @@ providers:
     token_url: "https://login.microsoftonline.com/${ENTRA_TENANT_ID}/oauth2/v2.0/token"
     user_info_url: "https://graph.microsoft.com/oidc/userinfo"
     logout_url: "https://login.microsoftonline.com/${ENTRA_TENANT_ID}/oauth2/v2.0/logout"
-    # Request basic OIDC scopes - email and groups require optional claims configuration in Azure Portal
+    # Request only OIDC scopes for user authentication
+    # The resulting access token is for Microsoft Graph API
+    # For programmatic API access, users get JWT tokens through the /tokens/generate endpoint
     scopes: ["openid", "email", "profile"]
     response_type: "code"
     grant_type: "authorization_code"
@@ -53,7 +55,7 @@ providers:
     groups_claim: "groups"
     email_claim: "email"
     name_claim: "name"
-    enabled: false
+    enabled: "${ENTRA_ENABLED}"
 
   github:
     display_name: "GitHub"
@@ -70,7 +72,7 @@ providers:
     groups_claim: null  # GitHub doesn't provide groups in basic scope
     email_claim: "email"
     name_claim: "name"
-    enabled: false  # Enable web-based OAuth2 flow for GitHub
+    enabled: "${GITHUB_ENABLED}"
 
   google:
     display_name: "Google"
@@ -87,7 +89,7 @@ providers:
     groups_claim: null  # Google doesn't provide groups in basic scope
     email_claim: "email"
     name_claim: "name"
-    enabled: false  # Disabled by default
+    enabled: "${GOOGLE_ENABLED}"
 
 # Default session settings
 session:
@@ -96,6 +98,7 @@ session:
   secure: true  # Set to false for development
   httponly: true
   samesite: "lax"
+  domain: "${SESSION_COOKIE_DOMAIN}"  # Set to your domain (with leading dot) to share cookies across subdomains, e.g., ".example.com"
 
 # Registry integration settings
 registry:

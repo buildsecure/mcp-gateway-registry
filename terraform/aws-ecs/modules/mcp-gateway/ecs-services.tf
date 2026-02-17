@@ -77,6 +77,7 @@ module "ecs_service_auth" {
       memory                 = tonumber(var.memory)
       essential              = true
       image                  = var.auth_server_image_uri
+      versionConsistency     = "disabled"
       readonlyRootFilesystem = false
 
       portMappings = [
@@ -106,7 +107,7 @@ module "ecs_service_auth" {
         },
         {
           name  = "AUTH_PROVIDER"
-          value = var.keycloak_domain != "" ? "keycloak" : "default"
+          value = var.entra_enabled ? "entra" : (var.keycloak_domain != "" ? "keycloak" : "default")
         },
         {
           name  = "KEYCLOAK_URL"
@@ -125,21 +126,130 @@ module "ecs_service_auth" {
           value = "mcp-gateway-web"
         },
         {
+          name  = "KEYCLOAK_M2M_CLIENT_ID"
+          value = "mcp-gateway-m2m"
+        },
+        {
+          name  = "ENTRA_ENABLED"
+          value = tostring(var.entra_enabled)
+        },
+        {
+          name  = "ENTRA_TENANT_ID"
+          value = var.entra_tenant_id
+        },
+        {
+          name  = "ENTRA_CLIENT_ID"
+          value = var.entra_client_id
+        },
+        {
           name  = "SCOPES_CONFIG_PATH"
           value = "/efs/auth_config/auth_config/scopes.yml"
+        },
+        {
+          name  = "SESSION_COOKIE_SECURE"
+          value = tostring(var.session_cookie_secure)
+        },
+        {
+          name  = "SESSION_COOKIE_DOMAIN"
+          value = var.session_cookie_domain
+        },
+        {
+          name  = "REGISTRY_STATIC_TOKEN_AUTH_ENABLED"
+          value = tostring(var.registry_static_token_auth_enabled)
+        },
+        {
+          name  = "REGISTRY_API_TOKEN"
+          value = var.registry_api_token
+        },
+        # Federation configuration (peer-to-peer registry sync)
+        {
+          name  = "REGISTRY_ID"
+          value = var.registry_id
+        },
+        {
+          name  = "FEDERATION_STATIC_TOKEN_AUTH_ENABLED"
+          value = tostring(var.federation_static_token_auth_enabled)
+        },
+        {
+          name  = "FEDERATION_STATIC_TOKEN"
+          value = var.federation_static_token
+        },
+        {
+          name  = "FEDERATION_ENCRYPTION_KEY"
+          value = var.federation_encryption_key
+        },
+        {
+          name  = "STORAGE_BACKEND"
+          value = var.storage_backend
+        },
+        {
+          name  = "DOCUMENTDB_HOST"
+          value = var.documentdb_endpoint
+        },
+        {
+          name  = "DOCUMENTDB_PORT"
+          value = "27017"
+        },
+        {
+          name  = "DOCUMENTDB_DATABASE"
+          value = var.documentdb_database
+        },
+        {
+          name  = "DOCUMENTDB_NAMESPACE"
+          value = var.documentdb_namespace
+        },
+        {
+          name  = "DOCUMENTDB_USE_TLS"
+          value = tostring(var.documentdb_use_tls)
+        },
+        {
+          name  = "DOCUMENTDB_USE_IAM"
+          value = tostring(var.documentdb_use_iam)
+        },
+        {
+          name  = "DOCUMENTDB_TLS_CA_FILE"
+          value = "/app/global-bundle.pem"
+        },
+        {
+          name  = "AUDIT_LOG_ENABLED"
+          value = tostring(var.audit_log_enabled)
+        },
+        {
+          name  = "AUDIT_LOG_MONGODB_TTL_DAYS"
+          value = tostring(var.audit_log_ttl_days)
         }
       ]
 
-      secrets = [
-        {
-          name      = "SECRET_KEY"
-          valueFrom = aws_secretsmanager_secret.secret_key.arn
-        },
-        {
-          name      = "KEYCLOAK_CLIENT_SECRET"
-          valueFrom = "${aws_secretsmanager_secret.keycloak_client_secret.arn}:client_secret::"
-        }
-      ]
+      secrets = concat(
+        [
+          {
+            name      = "SECRET_KEY"
+            valueFrom = aws_secretsmanager_secret.secret_key.arn
+          },
+          {
+            name      = "KEYCLOAK_CLIENT_SECRET"
+            valueFrom = "${aws_secretsmanager_secret.keycloak_client_secret.arn}:client_secret::"
+          },
+          {
+            name      = "KEYCLOAK_M2M_CLIENT_SECRET"
+            valueFrom = "${aws_secretsmanager_secret.keycloak_m2m_client_secret.arn}:client_secret::"
+          },
+          {
+            name      = "DOCUMENTDB_USERNAME"
+            valueFrom = "${var.documentdb_credentials_secret_arn}:username::"
+          },
+          {
+            name      = "DOCUMENTDB_PASSWORD"
+            valueFrom = "${var.documentdb_credentials_secret_arn}:password::"
+          }
+        ],
+        var.entra_enabled ? [
+          {
+            name      = "ENTRA_CLIENT_SECRET"
+            valueFrom = aws_secretsmanager_secret.entra_client_secret[0].arn
+          }
+        ] : []
+      )
 
       mountPoints = [
         {
@@ -290,6 +400,7 @@ module "ecs_service_registry" {
       memory                 = tonumber(var.memory)
       essential              = true
       image                  = var.registry_image_uri
+      versionConsistency     = "disabled"
       readonlyRootFilesystem = false
 
       portMappings = [
@@ -313,7 +424,7 @@ module "ecs_service_registry" {
       environment = [
         {
           name  = "GATEWAY_ADDITIONAL_SERVER_NAMES"
-          value = var.domain_name != "" ? var.domain_name : ""
+          value = join(" ", compact([var.domain_name, var.additional_server_names]))
         },
         {
           name  = "EC2_PUBLIC_DNS"
@@ -345,7 +456,19 @@ module "ecs_service_registry" {
         },
         {
           name  = "AUTH_PROVIDER"
-          value = var.keycloak_domain != "" ? "keycloak" : "default"
+          value = var.entra_enabled ? "entra" : (var.keycloak_domain != "" ? "keycloak" : "default")
+        },
+        {
+          name  = "ENTRA_ENABLED"
+          value = tostring(var.entra_enabled)
+        },
+        {
+          name  = "ENTRA_TENANT_ID"
+          value = var.entra_tenant_id
+        },
+        {
+          name  = "ENTRA_CLIENT_ID"
+          value = var.entra_client_id
         },
         {
           name  = "AWS_REGION"
@@ -354,27 +477,169 @@ module "ecs_service_registry" {
         {
           name  = "SCOPES_CONFIG_PATH"
           value = "/app/auth_server/scopes.yml"
+        },
+        {
+          name  = "EMBEDDINGS_PROVIDER"
+          value = var.embeddings_provider
+        },
+        {
+          name  = "EMBEDDINGS_MODEL_NAME"
+          value = var.embeddings_model_name
+        },
+        {
+          name  = "EMBEDDINGS_MODEL_DIMENSIONS"
+          value = tostring(var.embeddings_model_dimensions)
+        },
+        {
+          name  = "EMBEDDINGS_AWS_REGION"
+          value = var.embeddings_aws_region
+        },
+        {
+          name  = "SESSION_COOKIE_SECURE"
+          value = tostring(var.session_cookie_secure)
+        },
+        {
+          name  = "SESSION_COOKIE_DOMAIN"
+          value = var.session_cookie_domain
+        },
+        {
+          name  = "SECURITY_SCAN_ENABLED"
+          value = tostring(var.security_scan_enabled)
+        },
+        {
+          name  = "SECURITY_SCAN_ON_REGISTRATION"
+          value = tostring(var.security_scan_on_registration)
+        },
+        {
+          name  = "SECURITY_BLOCK_UNSAFE_SERVERS"
+          value = tostring(var.security_block_unsafe_servers)
+        },
+        {
+          name  = "SECURITY_ANALYZERS"
+          value = var.security_analyzers
+        },
+        {
+          name  = "SECURITY_SCAN_TIMEOUT"
+          value = tostring(var.security_scan_timeout)
+        },
+        {
+          name  = "SECURITY_ADD_PENDING_TAG"
+          value = tostring(var.security_add_pending_tag)
+        },
+        {
+          name  = "KEYCLOAK_ADMIN"
+          value = "admin"
+        },
+        {
+          name  = "STORAGE_BACKEND"
+          value = var.storage_backend
+        },
+        {
+          name  = "DOCUMENTDB_HOST"
+          value = var.documentdb_endpoint
+        },
+        {
+          name  = "DOCUMENTDB_PORT"
+          value = "27017"
+        },
+        {
+          name  = "DOCUMENTDB_DATABASE"
+          value = var.documentdb_database
+        },
+        {
+          name  = "DOCUMENTDB_NAMESPACE"
+          value = var.documentdb_namespace
+        },
+        {
+          name  = "DOCUMENTDB_USE_TLS"
+          value = tostring(var.documentdb_use_tls)
+        },
+        {
+          name  = "DOCUMENTDB_USE_IAM"
+          value = tostring(var.documentdb_use_iam)
+        },
+        {
+          name  = "DOCUMENTDB_TLS_CA_FILE"
+          value = "/app/global-bundle.pem"
+        },
+        {
+          name  = "REGISTRY_ID"
+          value = var.registry_id
+        },
+        {
+          name  = "FEDERATION_STATIC_TOKEN_AUTH_ENABLED"
+          value = tostring(var.federation_static_token_auth_enabled)
+        },
+        {
+          name  = "FEDERATION_STATIC_TOKEN"
+          value = var.federation_static_token
+        },
+        {
+          name  = "FEDERATION_ENCRYPTION_KEY"
+          value = var.federation_encryption_key
+        },
+        {
+          name  = "AUDIT_LOG_ENABLED"
+          value = tostring(var.audit_log_enabled)
+        },
+        {
+          name  = "AUDIT_LOG_MONGODB_TTL_DAYS"
+          value = tostring(var.audit_log_ttl_days)
+        },
+        {
+          name  = "DEPLOYMENT_MODE"
+          value = var.deployment_mode
+        },
+        {
+          name  = "REGISTRY_MODE"
+          value = var.registry_mode
         }
       ]
 
-      secrets = [
-        {
-          name      = "SECRET_KEY"
-          valueFrom = aws_secretsmanager_secret.secret_key.arn
-        },
-        {
-          name      = "ADMIN_PASSWORD"
-          valueFrom = aws_secretsmanager_secret.admin_password.arn
-        },
-        {
-          name      = "KEYCLOAK_CLIENT_SECRET"
-          valueFrom = "${aws_secretsmanager_secret.keycloak_client_secret.arn}:client_secret::"
-        },
-        {
-          name      = "KEYCLOAK_M2M_CLIENT_SECRET"
-          valueFrom = "${aws_secretsmanager_secret.keycloak_m2m_client_secret.arn}:client_secret::"
-        }
-      ]
+      secrets = concat(
+        [
+          {
+            name      = "SECRET_KEY"
+            valueFrom = aws_secretsmanager_secret.secret_key.arn
+          },
+          {
+            name      = "ADMIN_PASSWORD"
+            valueFrom = aws_secretsmanager_secret.admin_password.arn
+          },
+          {
+            name      = "KEYCLOAK_CLIENT_SECRET"
+            valueFrom = "${aws_secretsmanager_secret.keycloak_client_secret.arn}:client_secret::"
+          },
+          {
+            name      = "KEYCLOAK_M2M_CLIENT_SECRET"
+            valueFrom = "${aws_secretsmanager_secret.keycloak_m2m_client_secret.arn}:client_secret::"
+          },
+          {
+            name      = "KEYCLOAK_ADMIN_PASSWORD"
+            valueFrom = aws_secretsmanager_secret.keycloak_admin_password.arn
+          },
+          {
+            name      = "EMBEDDINGS_API_KEY"
+            valueFrom = aws_secretsmanager_secret.embeddings_api_key.arn
+          }
+        ],
+        var.storage_backend == "documentdb" ? [
+          {
+            name      = "DOCUMENTDB_USERNAME"
+            valueFrom = "${var.documentdb_credentials_secret_arn}:username::"
+          },
+          {
+            name      = "DOCUMENTDB_PASSWORD"
+            valueFrom = "${var.documentdb_credentials_secret_arn}:password::"
+          }
+        ] : [],
+        var.entra_enabled ? [
+          {
+            name      = "ENTRA_CLIENT_SECRET"
+            valueFrom = aws_secretsmanager_secret.entra_client_secret[0].arn
+          }
+        ] : []
+      )
 
       mountPoints = [
         {
@@ -502,7 +767,19 @@ module "ecs_service_registry" {
 
   tags = local.common_tags
 
-  depends_on = [module.ecs_service_auth]
+}
+
+
+# Allow mcpgw to communicate with registry on port 7860
+resource "aws_vpc_security_group_ingress_rule" "mcpgw_to_registry" {
+  security_group_id            = module.ecs_service_registry.security_group_id
+  referenced_security_group_id = module.ecs_service_mcpgw.security_group_id
+  from_port                    = 7860
+  to_port                      = 7860
+  ip_protocol                  = "tcp"
+  description                  = "Allow mcpgw to access registry API"
+
+  tags = local.common_tags
 }
 
 
@@ -582,6 +859,7 @@ module "ecs_service_currenttime" {
       memory                 = 1024
       essential              = true
       image                  = var.currenttime_image_uri
+      versionConsistency     = "disabled"
       readonlyRootFilesystem = false
 
       portMappings = [
@@ -636,7 +914,6 @@ module "ecs_service_currenttime" {
 
   tags = local.common_tags
 
-  depends_on = [module.ecs_service_registry]
 }
 
 
@@ -678,8 +955,8 @@ module "ecs_service_mcpgw" {
 
   create_task_exec_iam_role = true
   task_exec_iam_role_policies = {
-    SecretsManagerAccess      = aws_iam_policy.ecs_secrets_access.arn
-    EcsExecTaskExecution      = aws_iam_policy.ecs_exec_task_execution.arn
+    SecretsManagerAccess = aws_iam_policy.ecs_secrets_access.arn
+    EcsExecTaskExecution = aws_iam_policy.ecs_exec_task_execution.arn
   }
   create_tasks_iam_role = true
   tasks_iam_role_policies = {
@@ -705,6 +982,7 @@ module "ecs_service_mcpgw" {
       memory                 = 1024
       essential              = true
       image                  = var.mcpgw_image_uri
+      versionConsistency     = "disabled"
       readonlyRootFilesystem = false
 
       portMappings = [
@@ -788,7 +1066,6 @@ module "ecs_service_mcpgw" {
 
   tags = local.common_tags
 
-  depends_on = [module.ecs_service_registry]
 }
 
 
@@ -855,6 +1132,7 @@ module "ecs_service_realserverfaketools" {
       memory                 = 1024
       essential              = true
       image                  = var.realserverfaketools_image_uri
+      versionConsistency     = "disabled"
       readonlyRootFilesystem = false
 
       portMappings = [
@@ -909,7 +1187,6 @@ module "ecs_service_realserverfaketools" {
 
   tags = local.common_tags
 
-  depends_on = [module.ecs_service_registry]
 }
 
 
@@ -976,6 +1253,7 @@ module "ecs_service_flight_booking_agent" {
       memory                 = 1024
       essential              = true
       image                  = var.flight_booking_agent_image_uri
+      versionConsistency     = "disabled"
       readonlyRootFilesystem = false
 
       portMappings = [
@@ -1030,7 +1308,6 @@ module "ecs_service_flight_booking_agent" {
 
   tags = local.common_tags
 
-  depends_on = [module.ecs_service_registry]
 }
 
 
@@ -1097,6 +1374,7 @@ module "ecs_service_travel_assistant_agent" {
       memory                 = 1024
       essential              = true
       image                  = var.travel_assistant_agent_image_uri
+      versionConsistency     = "disabled"
       readonlyRootFilesystem = false
 
       portMappings = [
@@ -1151,5 +1429,4 @@ module "ecs_service_travel_assistant_agent" {
 
   tags = local.common_tags
 
-  depends_on = [module.ecs_service_registry]
 }

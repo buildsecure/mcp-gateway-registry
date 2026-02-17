@@ -9,6 +9,7 @@ from collections import defaultdict, deque
 from time import time
 
 from ..core.config import settings
+from ..core.endpoint_utils import get_endpoint_url_from_server_info
 from registry.constants import HealthStatus
 
 logger = logging.getLogger(__name__)
@@ -74,7 +75,7 @@ class HighPerformanceWebSocketManager:
         """Send initial status using cached data to avoid blocking."""
         try:
             # Use cached health data to avoid blocking on service calls
-            cached_data = health_service._get_cached_health_data()
+            cached_data = await health_service._get_cached_health_data()
             if cached_data:
                 await websocket.send_text(json.dumps(cached_data))
         except Exception as e:
@@ -110,7 +111,7 @@ class HighPerformanceWebSocketManager:
                     self.pending_updates.pop(key, None)
             else:
                 # Full status update (avoid this when possible)
-                broadcast_data = health_service._get_cached_health_data()
+                broadcast_data = await health_service._get_cached_health_data()
         
         if broadcast_data:
             await self._send_to_connections_optimized(broadcast_data)
@@ -256,7 +257,7 @@ class HealthMonitoringService:
         
         if service_path:
             # Single service update - get data efficiently
-            server_info = server_service.get_server_info(service_path)
+            server_info = await server_service.get_server_info(service_path)
             if server_info:
                 health_data = self._get_service_health_data_fast(service_path, server_info)
                 await self.websocket_manager.broadcast_update(service_path, health_data)
@@ -264,7 +265,7 @@ class HealthMonitoringService:
             # Full update - use cached data
             await self.websocket_manager.broadcast_update()
             
-    def _get_cached_health_data(self) -> Dict:
+    async def _get_cached_health_data(self) -> Dict:
         """Get cached health data to avoid expensive operations during WebSocket sends."""
         current_time = time()
         
@@ -274,7 +275,7 @@ class HealthMonitoringService:
             
         # Rebuild cache
         from ..services.server_service import server_service
-        all_servers = server_service.get_all_servers()
+        all_servers = await server_service.get_all_servers()
         
         data = {}
         for path, server_info in all_servers.items():
@@ -307,24 +308,24 @@ class HealthMonitoringService:
         """Perform health checks on all enabled services."""
         from ..services.server_service import server_service
         import httpx
-        
-        enabled_services = server_service.get_enabled_services()
+
+        enabled_services = await server_service.get_enabled_services()
         if not enabled_services:
             return
-            
+
         # Only log if there are many services to avoid spam
         if len(enabled_services) > 1:
             logger.debug(f"Performing health checks on {len(enabled_services)} enabled services")
-        
+
         # Track if any status changed to minimize broadcasts
         status_changed = False
-        
+
         # Perform actual health checks concurrently for better performance
         async with httpx.AsyncClient(timeout=httpx.Timeout(settings.health_check_timeout_seconds)) as client:
             # Batch process enabled services
             check_tasks = []
             for service_path in enabled_services:
-                server_info = server_service.get_server_info(service_path)
+                server_info = await server_service.get_server_info(service_path)
                 if server_info and server_info.get("proxy_pass_url"):
                     check_tasks.append(self._check_single_service(client, service_path, server_info))
             
@@ -345,10 +346,12 @@ class HealthMonitoringService:
             # Regenerate nginx configuration when health status changes
             try:
                 from ..core.nginx_service import nginx_service
-                enabled_servers = {
-                    path: server_service.get_server_info(path) 
-                    for path in server_service.get_enabled_services()
-                }
+                # Build enabled_servers dict with proper async/await
+                enabled_servers = {}
+                for path in await server_service.get_enabled_services():
+                    server_info = await server_service.get_server_info(path)
+                    if server_info:
+                        enabled_servers[path] = server_info
                 await nginx_service.generate_config_async(enabled_servers)
                 logger.info("Nginx configuration regenerated due to health status changes")
             except Exception as e:
@@ -635,20 +638,17 @@ class HealthMonitoringService:
         # Try endpoints based on supported transports, prioritizing streamable-http
         logger.info(f"[TRACE] No transport endpoint in URL: {proxy_pass_url}")
         logger.info(f"[TRACE] Supported transports: {supported_transports}")
-        base_url = proxy_pass_url.rstrip('/')
-        
+
         # Try streamable-http first (default preference)
         if "streamable-http" in supported_transports:
             logger.info(f"[TRACE] Trying streamable-http transport")
             # Build base headers without session ID
             headers = self._build_headers_for_server(server_info, include_session_id=False)
 
-            # Only try /mcp endpoint for streamable-http transport
-            # Don't append /mcp if URL already has a transport endpoint (/mcp or /sse)
-            if base_url.endswith('/mcp') or base_url.endswith('/sse') or '/mcp/' in base_url or '/sse/' in base_url:
-                endpoint = f"{base_url}"
-            else:
-                endpoint = f"{base_url}/mcp"
+            # Resolve endpoint URL using centralized utility
+            # Priority: explicit mcp_endpoint > URL detection > append /mcp
+            endpoint = get_endpoint_url_from_server_info(server_info, transport_type="streamable-http")
+            logger.info(f"[TRACE] Resolved streamable-http endpoint: {endpoint}")
 
             try:
                 # Step 1: Initialize session to get session ID
@@ -717,10 +717,10 @@ class HealthMonitoringService:
         if "sse" in supported_transports:
             logger.info(f"[TRACE] Trying SSE transport")
             try:
-                if base_url.endswith('/sse'):
-                    sse_endpoint = f"{base_url}"
-                else:
-                    sse_endpoint = f"{base_url}/sse"
+                # Resolve SSE endpoint URL using centralized utility
+                # Priority: explicit sse_endpoint > URL detection > append /sse
+                sse_endpoint = get_endpoint_url_from_server_info(server_info, transport_type="sse")
+                logger.info(f"[TRACE] Resolved SSE endpoint: {sse_endpoint}")
                 # Build headers including server-specific headers
                 headers = self._build_headers_for_server(server_info)
                 # Use shorter timeout for SSE since it starts streaming immediately
@@ -745,11 +745,12 @@ class HealthMonitoringService:
         if not supported_transports or supported_transports == []:
             logger.info(f"[TRACE] No specific transports defined, trying defaults")
             headers = self._build_headers_for_server(server_info)
-            
-            # Only try /mcp endpoint for default streamable-http transport
-            endpoint = f"{base_url}/mcp"
+
+            # Resolve default streamable-http endpoint using centralized utility
+            endpoint = get_endpoint_url_from_server_info(server_info, transport_type="streamable-http")
+            logger.info(f"[TRACE] Resolved default streamable-http endpoint: {endpoint}")
             ping_payload = '{ "jsonrpc": "2.0", "id": "0", "method": "ping" }'
-            
+
             try:
                 logger.info(f"[TRACE] Trying default endpoint: {endpoint}")
                 logger.info(f"[TRACE] Headers being sent: {headers}")
@@ -763,9 +764,11 @@ class HealthMonitoringService:
                     return False, f"unhealthy: status {response.status_code}"
             except Exception as e:
                 logger.warning(f"Health check failed for {endpoint}: {type(e).__name__} - {e}")
-                
+
             try:
-                sse_endpoint = f"{base_url}/sse"
+                # Resolve default SSE endpoint using centralized utility
+                sse_endpoint = get_endpoint_url_from_server_info(server_info, transport_type="sse")
+                logger.info(f"[TRACE] Resolved default SSE endpoint: {sse_endpoint}")
                 # Build headers including server-specific headers
                 headers = self._build_headers_for_server(server_info)
                 # Use shorter timeout for SSE since it starts streaming immediately
@@ -895,29 +898,84 @@ class HealthMonitoringService:
             await asyncio.sleep(0.5)
 
             # Get server info to pass transport configuration
-            server_info = server_service.get_server_info(service_path)
+            server_info = await server_service.get_server_info(service_path)
             logger.info(f"Fetching tools from {proxy_pass_url} for {service_path}")
-            tool_list = await mcp_client_service.get_tools_from_server_with_server_info(proxy_pass_url, server_info)
-            logger.info(f"Tool fetch result for {service_path}: {len(tool_list) if tool_list else 'None'} tools")
-            
+
+            # Use the new connection result function to get both tools and server info
+            connection_result = await mcp_client_service.get_mcp_connection_result(
+                proxy_pass_url,
+                server_info
+            )
+
+            tool_list = connection_result.get("tools") if connection_result else None
+            mcp_server_info = connection_result.get("server_info") if connection_result else None
+
+            logger.info(
+                f"Tool fetch result for {service_path}: "
+                f"{len(tool_list) if tool_list else 'None'} tools"
+            )
+
             if tool_list is not None:
                 new_tool_count = len(tool_list)
-                current_server_info = server_service.get_server_info(service_path)
+                current_server_info = await server_service.get_server_info(service_path)
                 if current_server_info:
                     current_tool_count = current_server_info.get("num_tools", 0)
-                    
+
                     # Update if count changed OR if we have no tool details yet
                     current_tool_list = current_server_info.get("tool_list", [])
-                    if current_tool_count != new_tool_count or not current_tool_list:
+
+                    # Check if MCP server version changed
+                    current_mcp_version = current_server_info.get("mcp_server_version")
+                    new_mcp_version = mcp_server_info.get("version") if mcp_server_info else None
+
+                    # Log warning if version changed
+                    if (
+                        current_mcp_version
+                        and new_mcp_version
+                        and current_mcp_version != new_mcp_version
+                    ):
+                        logger.warning(
+                            f"MCP server version change detected for {service_path}: "
+                            f"{current_mcp_version} -> {new_mcp_version}"
+                        )
+
+                    needs_update = (
+                        current_tool_count != new_tool_count
+                        or not current_tool_list
+                        or current_mcp_version != new_mcp_version
+                    )
+
+                    if needs_update:
                         updated_server_info = current_server_info.copy()
                         updated_server_info["tool_list"] = tool_list
                         updated_server_info["num_tools"] = new_tool_count
-                        
-                        server_service.update_server(service_path, updated_server_info)
+
+                        # Store MCP server info if available
+                        if mcp_server_info:
+                            if mcp_server_info.get("version"):
+                                new_ver = mcp_server_info["version"]
+                                # Track previous version and change timestamp
+                                if (
+                                    current_mcp_version
+                                    and current_mcp_version != new_ver
+                                ):
+                                    updated_server_info["mcp_server_version_previous"] = current_mcp_version
+                                    updated_server_info["mcp_server_version_updated_at"] = (
+                                        datetime.now(timezone.utc).isoformat()
+                                    )
+                                updated_server_info["mcp_server_version"] = new_ver
+                                logger.info(
+                                    f"Storing MCP server version for {service_path}: "
+                                    f"{new_ver}"
+                                )
+                            if mcp_server_info.get("name"):
+                                updated_server_info["mcp_server_name"] = mcp_server_info["name"]
+
+                        await server_service.update_server(service_path, updated_server_info)
 
                         # Update scopes.yml with newly discovered tools
                         try:
-                            from ..utils.scopes_manager import update_server_scopes
+                            from ..services.scope_service import update_server_scopes
                             tool_names = [tool["name"] for tool in tool_list if "name" in tool]
                             await update_server_scopes(service_path, current_server_info.get("server_name", "Unknown"), tool_names)
                             logger.info(f"Updated scopes for {service_path} with {len(tool_names)} discovered tools")
@@ -930,11 +988,11 @@ class HealthMonitoringService:
         except Exception as e:
             logger.warning(f"Failed to fetch tools for {service_path}: {e}")
         
-    def get_all_health_status(self) -> Dict:
+    async def get_all_health_status(self) -> Dict:
         """Get health status for all services."""
         from ..services.server_service import server_service
-        
-        all_servers = server_service.get_all_servers()
+
+        all_servers = await server_service.get_all_servers()
         
         data = {}
         for path, server_info in all_servers.items():
@@ -946,8 +1004,8 @@ class HealthMonitoringService:
         """Perform an immediate health check for a single service."""
         from ..services.server_service import server_service
         import httpx
-        
-        server_info = server_service.get_server_info(service_path)
+
+        server_info = await server_service.get_server_info(service_path)
         if not server_info:
             return "error: server not registered", None
 
@@ -1009,10 +1067,12 @@ class HealthMonitoringService:
         if previous_status != current_status:
             try:
                 from ..core.nginx_service import nginx_service
-                enabled_servers = {
-                    path: server_service.get_server_info(path) 
-                    for path in server_service.get_enabled_services()
-                }
+                # Build enabled_servers dict with proper async/await
+                enabled_servers = {}
+                for path in await server_service.get_enabled_services():
+                    server_info = await server_service.get_server_info(path)
+                    if server_info:
+                        enabled_servers[path] = server_info
                 await nginx_service.generate_config_async(enabled_servers)
                 logger.info(f"Nginx configuration regenerated due to status change for {service_path}: {previous_status} -> {current_status}")
             except Exception as e:
@@ -1020,18 +1080,16 @@ class HealthMonitoringService:
 
         return current_status, last_checked_time
 
-    def _get_service_health_data(self, service_path: str) -> Dict:
+    def _get_service_health_data(self, service_path: str, server_info: Dict = None) -> Dict:
         """Get health data for a specific service - legacy method, use _get_service_health_data_fast for better performance."""
-        from ..services.server_service import server_service
-        server_info = server_service.get_server_info(service_path)
         return self._get_service_health_data_fast(service_path, server_info or {})
         
     def _get_service_health_data_fast(self, service_path: str, server_info: Dict) -> Dict:
         """Get health data for a specific service - optimized version."""
         from ..services.server_service import server_service
-        
-        # Quick enabled check using cached server_info if possible
-        is_enabled = server_service.is_service_enabled(service_path)
+
+        # Quick enabled check from server_info
+        is_enabled = server_info.get("is_enabled", False)
         
         if not is_enabled:
             status = "disabled"

@@ -220,8 +220,9 @@ class SecurityScheme(BaseModel):
         description="OpenID Connect discovery URL",
     )
 
-    class Config:
-        populate_by_name = True  # Allow both snake_case and camelCase on input
+    model_config = ConfigDict(
+        populate_by_name=True  # Allow both snake_case and camelCase on input
+    )
 
     @field_validator("type")
     @classmethod
@@ -270,8 +271,7 @@ class AgentProvider(BaseModel):
         description="Provider website or documentation URL",
     )
 
-    class Config:
-        populate_by_name = True
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class Skill(BaseModel):
@@ -319,8 +319,9 @@ class Skill(BaseModel):
         description="Skill-level security requirements",
     )
 
-    class Config:
-        populate_by_name = True  # Allow both snake_case and camelCase on input
+    model_config = ConfigDict(
+        populate_by_name=True  # Allow both snake_case and camelCase on input
+    )
 
     @field_validator("id")
     @classmethod
@@ -456,11 +457,17 @@ class AgentCard(BaseModel):
         alias="isEnabled",
         description="Whether agent is enabled in registry",
     )
-    num_stars: int = Field(
-        0,
-        ge=0,
+    num_stars: float = Field(
+        0.0,
+        ge=0.0,
+        le=5.0,
         alias="numStars",
-        description="Community rating",
+        description="Average community rating (0.0-5.0)",
+    )
+    rating_details: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        alias="ratingDetails",
+        description="Individual user ratings with username and rating value",
     )
     license: str = Field(
         "N/A",
@@ -486,13 +493,20 @@ class AgentCard(BaseModel):
 
     # Access control
     visibility: str = Field(
-        "public",
-        description="public, private, or group-restricted",
+        "internal",
+        description="public, group-restricted, or internal (default for security)",
     )
     allowed_groups: List[str] = Field(
         default_factory=list,
         alias="allowedGroups",
-        description="Groups with access",
+        description="Groups with access when visibility is group-restricted",
+    )
+
+    # Federation sync metadata
+    sync_metadata: Optional[Dict[str, Any]] = Field(
+        default=None,
+        alias="syncMetadata",
+        description="Metadata for items synced from peer registries",
     )
 
     # Validation and trust
@@ -506,8 +520,9 @@ class AgentCard(BaseModel):
         description="unverified, community, verified, trusted",
     )
 
-    class Config:
-        populate_by_name = True  # Allow both snake_case and camelCase on input
+    model_config = ConfigDict(
+        populate_by_name=True  # Allow both snake_case and camelCase on input
+    )
 
     @field_validator("protocol_version")
     @classmethod
@@ -545,7 +560,7 @@ class AgentCard(BaseModel):
         v: str,
     ) -> str:
         """Validate visibility value."""
-        valid_values = ["public", "private", "group-restricted"]
+        valid_values = ["public", "group-restricted", "internal"]
         if v not in valid_values:
             raise ValueError(
                 f"Visibility must be one of: {', '.join(valid_values)}"
@@ -654,11 +669,12 @@ class AgentInfo(BaseModel):
         alias="numSkills",
         description="Number of skills",
     )
-    num_stars: int = Field(
-        0,
-        ge=0,
+    num_stars: float = Field(
+        0.0,
+        ge=0.0,
+        le=5.0,
         alias="numStars",
-        description="Community rating",
+        description="Average community rating (0.0-5.0)",
     )
     is_enabled: bool = Field(
         False,
@@ -678,9 +694,20 @@ class AgentInfo(BaseModel):
         alias="trustLevel",
         description="unverified, community, verified, trusted",
     )
+    sync_metadata: Optional[Dict[str, Any]] = Field(
+        default=None,
+        alias="syncMetadata",
+        description="Federation sync metadata for items from peer registries",
+    )
+    registered_by: Optional[str] = Field(
+        None,
+        alias="registeredBy",
+        description="Username who registered the agent",
+    )
 
-    class Config:
-        populate_by_name = True  # Allow both snake_case and camelCase on input
+    model_config = ConfigDict(
+        populate_by_name=True  # Allow both snake_case and camelCase on input
+    )
 
 
 class AgentRegistrationRequest(BaseModel):
@@ -745,8 +772,8 @@ class AgentRegistrationRequest(BaseModel):
         description="License information",
     )
     visibility: str = Field(
-        default="public",
-        description="Visibility: public, private, or group-restricted",
+        default="internal",
+        description="Visibility: public, group-restricted, or internal (default)",
     )
 
     model_config = ConfigDict(populate_by_name=True)

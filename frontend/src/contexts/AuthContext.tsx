@@ -1,8 +1,26 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import axios from 'axios';
 
+// Get base URL from <base> tag for path-based routing (e.g., /registry)
+const getBaseURL = () => {
+  const baseTag = document.querySelector('base');
+  if (baseTag && baseTag.href) {
+    const url = new URL(baseTag.href);
+    return url.pathname.replace(/\/$/, '');
+  }
+  return '';
+};
+
 // Configure axios to include credentials (cookies) with all requests
 axios.defaults.withCredentials = true;
+
+interface UIPermissions {
+  list_service?: string[];
+  health_check_service?: string[];
+  toggle_service?: string[];
+  list_agents?: string[];
+  [key: string]: string[] | undefined;
+}
 
 interface User {
   username: string;
@@ -13,6 +31,7 @@ interface User {
   provider?: string;
   can_modify_servers?: boolean;
   is_admin?: boolean;
+  ui_permissions?: UIPermissions;
 }
 
 interface AuthContextType {
@@ -41,6 +60,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    // Set axios baseURL from <base> tag when component mounts
+    axios.defaults.baseURL = getBaseURL();
     checkAuth();
   }, []);
 
@@ -57,6 +78,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         provider: userData.provider,
         can_modify_servers: userData.can_modify_servers || false,
         is_admin: userData.is_admin || false,
+        ui_permissions: userData.ui_permissions || {},
       });
     } catch (error) {
       // User not authenticated

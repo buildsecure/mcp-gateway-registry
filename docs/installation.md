@@ -4,35 +4,208 @@ Complete installation instructions for the MCP Gateway & Registry on various pla
 
 ## Prerequisites
 
-- **Node.js 16+**: Required for building the React frontend
-- **Docker & Docker Compose**: Container runtime and orchestration
-- **Amazon Cognito**: Identity provider for authentication (see [Cognito Setup Guide](cognito.md))
+- **Node.js 16+**: Required for building the React frontend (not needed with `--prebuilt` flag)
+- **Container Runtime**: Choose one:
+  - **Docker & Docker Compose**: Standard container runtime
+  - **Podman & Podman Compose**: Rootless alternative (recommended for macOS)
+- **Amazon Cognito or Keycloak**: Identity provider for authentication (see [Cognito Setup Guide](cognito.md) or [Keycloak Integration](keycloak-integration.md))
 - **SSL Certificate**: Optional for HTTPS deployment in production
 
-## Quick Start (5 Minutes)
+## Quick Start
+
+### Docker Installation (Default)
 
 ```bash
 # 1. Clone and setup
 git clone https://github.com/agentic-community/mcp-gateway-registry.git
 cd mcp-gateway-registry
-
-# 2. Configure environment
 cp .env.example .env
-# Edit .env with your credentials
 
-# 3. Generate authentication credentials
-./credentials-provider/generate_creds.sh
+# 2. Setup Python virtual environment
+uv sync
+source .venv/bin/activate
 
-# 4. Install prerequisites
-curl -LsSf https://astral.sh/uv/install.sh | sh
-sudo apt-get update && sudo apt-get install -y docker.io docker-compose
+# 3. Download embeddings model
+uv pip install -U huggingface_hub
+hf download sentence-transformers/all-MiniLM-L6-v2 --local-dir ${HOME}/mcp-gateway/models/all-MiniLM-L6-v2
 
-# 5. Deploy
-./build_and_run.sh
+# 4. Configure environment - edit .env with your passwords
+nano .env
+# Set: KEYCLOAK_ADMIN_PASSWORD, INITIAL_ADMIN_PASSWORD (must match), KEYCLOAK_DB_PASSWORD
+# Set: SESSION_COOKIE_SECURE=false (for HTTP localhost)
 
-# 6. Access registry
-open http://localhost:7860
+# Generate SECRET_KEY
+SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(64))")
+sed -i "s/^#*\s*SECRET_KEY=.*/SECRET_KEY=$SECRET_KEY/" .env
+
+# 5. Deploy with pre-built images
+export DOCKERHUB_ORG=mcpgateway
+source .env
+export KEYCLOAK_ADMIN="${KEYCLOAK_ADMIN:-admin}"
+./build_and_run.sh --prebuilt
+# Press Ctrl+C when logs are streaming - containers continue running
+
+# 6. Initialize MongoDB
+docker compose up mongodb-init
+docker compose restart auth-server
+
+# 7. Initialize Keycloak (wait for Keycloak to start first)
+# Disable SSL for master realm
+ADMIN_TOKEN=$(curl -s -X POST "http://localhost:8080/realms/master/protocol/openid-connect/token" \
+    -H "Content-Type: application/x-www-form-urlencoded" \
+    -d "username=${KEYCLOAK_ADMIN}" \
+    -d "password=${KEYCLOAK_ADMIN_PASSWORD}" \
+    -d "grant_type=password" \
+    -d "client_id=admin-cli" | jq -r '.access_token') && \
+curl -X PUT "http://localhost:8080/admin/realms/master" \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"sslRequired": "none"}'
+
+# Initialize realm and clients
+chmod +x keycloak/setup/init-keycloak.sh
+./keycloak/setup/init-keycloak.sh
+
+# Disable SSL for application realm
+ADMIN_TOKEN=$(curl -s -X POST "http://localhost:8080/realms/master/protocol/openid-connect/token" \
+    -H "Content-Type: application/x-www-form-urlencoded" \
+    -d "username=${KEYCLOAK_ADMIN}" \
+    -d "password=${KEYCLOAK_ADMIN_PASSWORD}" \
+    -d "grant_type=password" \
+    -d "client_id=admin-cli" | jq -r '.access_token') && \
+curl -X PUT "http://localhost:8080/admin/realms/mcp-gateway" \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"sslRequired": "none"}'
+
+# Get client credentials
+chmod +x keycloak/setup/get-all-client-credentials.sh
+./keycloak/setup/get-all-client-credentials.sh
+
+# Update .env with client secrets from .oauth-tokens/keycloak-client-secrets.txt
+cat .oauth-tokens/keycloak-client-secrets.txt
+nano .env  # Update KEYCLOAK_CLIENT_SECRET and KEYCLOAK_M2M_CLIENT_SECRET
+
+# Recreate containers with new credentials
+./build_and_run.sh --prebuilt
+
+# 8. Setup users and service accounts
+chmod +x ./cli/bootstrap_user_and_m2m_setup.sh
+./cli/bootstrap_user_and_m2m_setup.sh
+
+# 9. Access registry
+open http://localhost:7860  # macOS
+# xdg-open http://localhost:7860  # Linux
+# Login: admin / <KEYCLOAK_ADMIN_PASSWORD>
 ```
+
+For the complete step-by-step guide with detailed explanations, see the [Quick Start Guide](quickstart.md).
+
+### Podman Installation (Rootless Alternative)
+
+**Recommended for macOS and rootless Linux environments**
+
+```bash
+# 1. Clone and setup
+git clone https://github.com/agentic-community/mcp-gateway-registry.git
+cd mcp-gateway-registry
+cp .env.example .env
+
+# 2. Install Podman (macOS)
+brew install podman-desktop
+# OR download from: https://podman-desktop.io/
+
+# 3. Initialize Podman machine (macOS)
+podman machine init --cpus 4 --memory 8192 --disk-size 50
+podman machine start
+
+# 4. Setup Python virtual environment
+uv sync
+source .venv/bin/activate
+
+# 5. Download embeddings model
+uv pip install -U huggingface_hub
+hf download sentence-transformers/all-MiniLM-L6-v2 --local-dir ${HOME}/mcp-gateway/models/all-MiniLM-L6-v2
+
+# 6. Configure environment - edit .env with your passwords
+nano .env
+# Set: KEYCLOAK_ADMIN_PASSWORD, INITIAL_ADMIN_PASSWORD (must match), KEYCLOAK_DB_PASSWORD
+# Set: SESSION_COOKIE_SECURE=false (for HTTP localhost)
+# For Podman: Set KEYCLOAK_URL=http://localhost:18080
+
+# Generate SECRET_KEY
+SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(64))")
+sed -i "s/^#*\s*SECRET_KEY=.*/SECRET_KEY=$SECRET_KEY/" .env
+
+# 7. Deploy with Podman
+export DOCKERHUB_ORG=mcpgateway
+source .env
+export KEYCLOAK_ADMIN="${KEYCLOAK_ADMIN:-admin}"
+./build_and_run.sh --prebuilt --podman
+# Apple Silicon: Use ./build_and_run.sh --podman (without --prebuilt)
+# Press Ctrl+C when logs are streaming - containers continue running
+
+# 8. Initialize MongoDB
+podman compose up mongodb-init
+podman compose restart auth-server
+
+# 9. Initialize Keycloak (wait for Keycloak to start first)
+# Note: Podman uses port 18080 for Keycloak
+ADMIN_TOKEN=$(curl -s -X POST "http://localhost:18080/realms/master/protocol/openid-connect/token" \
+    -H "Content-Type: application/x-www-form-urlencoded" \
+    -d "username=${KEYCLOAK_ADMIN}" \
+    -d "password=${KEYCLOAK_ADMIN_PASSWORD}" \
+    -d "grant_type=password" \
+    -d "client_id=admin-cli" | jq -r '.access_token') && \
+curl -X PUT "http://localhost:18080/admin/realms/master" \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"sslRequired": "none"}'
+
+# Initialize realm and clients
+chmod +x keycloak/setup/init-keycloak.sh
+KEYCLOAK_URL=http://localhost:18080 ./keycloak/setup/init-keycloak.sh
+
+# Disable SSL for application realm
+ADMIN_TOKEN=$(curl -s -X POST "http://localhost:18080/realms/master/protocol/openid-connect/token" \
+    -H "Content-Type: application/x-www-form-urlencoded" \
+    -d "username=${KEYCLOAK_ADMIN}" \
+    -d "password=${KEYCLOAK_ADMIN_PASSWORD}" \
+    -d "grant_type=password" \
+    -d "client_id=admin-cli" | jq -r '.access_token') && \
+curl -X PUT "http://localhost:18080/admin/realms/mcp-gateway" \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"sslRequired": "none"}'
+
+# Get client credentials
+chmod +x keycloak/setup/get-all-client-credentials.sh
+KEYCLOAK_URL=http://localhost:18080 ./keycloak/setup/get-all-client-credentials.sh
+
+# Update .env with client secrets
+cat .oauth-tokens/keycloak-client-secrets.txt
+nano .env  # Update KEYCLOAK_CLIENT_SECRET and KEYCLOAK_M2M_CLIENT_SECRET
+
+# Recreate containers with new credentials
+./build_and_run.sh --prebuilt --podman
+
+# 10. Setup users and service accounts
+chmod +x ./cli/bootstrap_user_and_m2m_setup.sh
+KEYCLOAK_URL=http://localhost:18080 ./cli/bootstrap_user_and_m2m_setup.sh
+
+# 11. Access registry (note the different port for Podman)
+open http://localhost:8080  # macOS
+# xdg-open http://localhost:8080  # Linux
+# Login: admin / <KEYCLOAK_ADMIN_PASSWORD>
+```
+
+> **Note for Apple Silicon:** Don't use `--prebuilt` with Podman on ARM64. Use `./build_and_run.sh --podman` instead. See [Podman on Apple Silicon Guide](podman-apple-silicon.md).
+
+**Podman Port Mapping:**
+- Main interface: `http://localhost:8080` (HTTP) or `https://localhost:8443` (HTTPS)
+- Registry API: `http://localhost:7860` (unchanged)
+- Keycloak: `http://localhost:18080` (instead of 8080)
+- All other internal services: unchanged ports
 
 ## Installation on Amazon EC2
 
@@ -99,6 +272,165 @@ open http://localhost:7860
    ```bash
    ./build_and_run.sh
    ```
+
+## Podman Installation (Rootless Containers)
+
+Podman is a daemonless container engine that provides rootless container execution, making it ideal for macOS and environments where Docker requires privileged access.
+
+### Benefits of Podman
+
+- ✅ **Rootless Execution**: No sudo or privileged ports required
+- ✅ **macOS Native**: Works seamlessly with Podman Desktop on macOS
+- ✅ **Security**: Enhanced container isolation without root privileges
+- ✅ **Compatibility**: Drop-in replacement for Docker with similar CLI commands
+
+### Installation on macOS
+
+**Option 1: Podman Desktop (Recommended)**
+
+```bash
+# Install via Homebrew
+brew install podman-desktop
+
+# Or download directly from:
+# https://podman-desktop.io/
+```
+
+**Option 2: Podman CLI Only**
+
+```bash
+# Install Podman
+brew install podman
+
+# Initialize Podman machine
+podman machine init --cpus 4 --memory 8192 --disk-size 50
+podman machine start
+
+# Verify installation
+podman --version
+podman compose version
+```
+
+### Installation on Linux
+
+```bash
+# Ubuntu/Debian
+sudo apt-get update
+sudo apt-get install -y podman podman-compose
+
+# Fedora/RHEL
+sudo dnf install -y podman podman-compose
+
+# Arch Linux
+sudo pacman -S podman podman-compose
+
+# Verify installation
+podman --version
+podman compose version
+```
+
+### Deploying with Podman
+
+```bash
+# Navigate to repository
+cd mcp-gateway-registry
+
+# Configure environment
+cp .env.example .env
+nano .env  # Configure required values
+# Important: Set KEYCLOAK_URL=http://localhost:18080 for Podman
+
+# Deploy with Podman (explicit)
+./build_and_run.sh --prebuilt --podman
+
+# Apple Silicon: Use without --prebuilt
+# ./build_and_run.sh --podman
+
+# Or let the script auto-detect (will use Podman if Docker not available)
+./build_and_run.sh --prebuilt
+```
+
+After initial deployment, you must complete the MongoDB and Keycloak initialization steps. See the [Podman Installation Quick Start](#podman-installation-rootless-alternative) above for the complete sequence including:
+- MongoDB initialization (`podman compose up mongodb-init`)
+- Keycloak realm setup (using port 18080)
+- Client credential retrieval and .env update
+- Container recreation to apply credentials
+- User and service account setup
+
+> **Apple Silicon Warning:** Don't use `--prebuilt` with Podman on Apple Silicon Macs. Use `./build_and_run.sh --podman` instead. See [Podman on Apple Silicon Guide](podman-apple-silicon.md).
+
+### Accessing Services with Podman
+
+**Important Port Differences:**
+
+Podman uses non-privileged host ports to avoid requiring root access:
+
+| Service | Docker Port | Podman Port | Description |
+|---------|-------------|-------------|-------------|
+| Main UI (HTTP) | `http://localhost` | `http://localhost:8080` | Web interface |
+| Main UI (HTTPS) | `https://localhost` | `https://localhost:8443` | Secure web interface |
+| Registry API | `http://localhost:7860` | `http://localhost:7860` | API endpoint (unchanged) |
+| Auth Server | `http://localhost:8888` | `http://localhost:8888` | Auth service (unchanged) |
+| Keycloak | `http://localhost:8080` | `http://localhost:18080` | IdP (Podman uses 18080 because 8080 is used by the Registry UI) |
+| Prometheus | `http://localhost:9090` | `http://localhost:9090` | Metrics (unchanged) |
+| Grafana | `http://localhost:3000` | `http://localhost:3000` | Dashboards (unchanged) |
+
+**Access the registry:**
+```bash
+# With Podman
+open http://localhost:8080
+
+# With Docker
+open http://localhost
+```
+
+### Podman-Specific Configuration
+
+The deployment uses `docker-compose.podman.yml` when using Podman, which:
+
+1. **Remaps privileged ports**: Maps container ports 80→8080 and 443→8443 on the host
+2. **Adds SELinux labels**: Adds `:z` mount options for SELinux compatibility (Linux)
+3. **Maintains compatibility**: All internal service-to-service communication unchanged
+
+### Troubleshooting Podman
+
+**Issue: Permission denied on volume mounts**
+
+```bash
+# Ensure directories exist with proper permissions
+mkdir -p ${HOME}/mcp-gateway/{servers,agents,models,logs,security_scans,auth_server,ssl}
+chmod -R 755 ${HOME}/mcp-gateway
+```
+
+**Issue: Podman machine not starting (macOS)**
+
+```bash
+# Reset Podman machine
+podman machine stop
+podman machine rm
+podman machine init --cpus 4 --memory 8192 --disk-size 50
+podman machine start
+```
+
+**Issue: Port conflicts**
+
+```bash
+# Check what's using ports 8080 or 8443
+lsof -i :8080
+lsof -i :8443
+
+# Stop conflicting services or use different ports by editing docker-compose.podman.yml
+```
+
+**Issue: Podman compose command not found**
+
+```bash
+# Install podman-compose separately
+pip install podman-compose
+
+# Or use podman-compose wrapper
+brew install podman-compose
+```
 
 ### HTTPS Configuration
 
@@ -230,7 +562,7 @@ graph TB
 
 ### Key Benefits of EKS Deployment
 
-- **High Availability**: Multi-AZ pod distribution
+- **Multi-AZ Support**: Pod distribution across availability zones
 - **Auto Scaling**: Horizontal pod autoscaling based on metrics
 - **Service Mesh**: Istio integration for advanced traffic management
 - **Observability**: Native integration with CloudWatch and Prometheus
@@ -317,5 +649,5 @@ For more troubleshooting help, see [Troubleshooting Guide](troubleshooting.md).
 
 - [Authentication Setup](auth.md) - Configure identity providers
 - [AI Assistant Integration](ai-coding-assistants-setup.md) - Setup development tools
-- [Production Deployment](production-deployment.md) - High availability configuration
+- [AWS ECS Deployment](../terraform/aws-ecs/README.md) - Multi-instance configuration
 - [API Reference](registry_api.md) - Programmatic management

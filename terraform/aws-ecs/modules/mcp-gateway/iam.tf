@@ -12,12 +12,18 @@ resource "aws_iam_policy" "ecs_secrets_access" {
         Action = [
           "secretsmanager:GetSecretValue"
         ]
-        Resource = [
-          aws_secretsmanager_secret.secret_key.arn,
-          aws_secretsmanager_secret.admin_password.arn,
-          aws_secretsmanager_secret.keycloak_client_secret.arn,
-          aws_secretsmanager_secret.keycloak_m2m_client_secret.arn
-        ]
+        Resource = concat(
+          [
+            aws_secretsmanager_secret.secret_key.arn,
+            aws_secretsmanager_secret.admin_password.arn,
+            aws_secretsmanager_secret.keycloak_client_secret.arn,
+            aws_secretsmanager_secret.keycloak_m2m_client_secret.arn,
+            aws_secretsmanager_secret.embeddings_api_key.arn,
+            aws_secretsmanager_secret.keycloak_admin_password.arn
+          ],
+          var.documentdb_credentials_secret_arn != "" ? [var.documentdb_credentials_secret_arn] : [],
+          var.entra_enabled ? [aws_secretsmanager_secret.entra_client_secret[0].arn] : []
+        )
       }
     ]
   })

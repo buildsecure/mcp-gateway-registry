@@ -15,6 +15,7 @@ from fastapi import (
     APIRouter,
     Depends,
     HTTPException,
+    Request,
     status,
     Query,
 )
@@ -22,6 +23,7 @@ from fastapi.responses import JSONResponse
 import httpx
 
 from ..auth.dependencies import nginx_proxied_auth, SCOPES_CONFIG
+from ..audit import set_audit_action
 from ..services.agent_service import agent_service
 from ..schemas.agent_models import (
     AgentCard,
@@ -29,7 +31,16 @@ from ..schemas.agent_models import (
     AgentProvider,
     AgentRegistrationRequest,
 )
+from pydantic import BaseModel
 from ..core.config import settings
+from ..repositories.factory import get_search_repository
+from ..repositories.interfaces import SearchRepositoryBase
+from ..utils.request_utils import get_client_ip
+
+
+def get_search_repo() -> SearchRepositoryBase:
+    """Get search repository instance."""
+    return get_search_repository()
 
 
 # Configure logging with basicConfig
@@ -42,6 +53,96 @@ logger = logging.getLogger(__name__)
 
 
 router = APIRouter()
+
+
+async def _perform_agent_security_scan_on_registration(
+    path: str,
+    agent_card: AgentCard,
+    agent_card_dict: dict,
+) -> bool:
+    """Perform security scan on newly registered agent.
+
+    Handles the complete security scan workflow including:
+    - Running the security scan with configured analyzers
+    - Adding security-pending tag if scan fails
+    - Disabling agent if configured and scan fails
+    - Updating FAISS with disabled state if agent disabled
+
+    All scan failures are non-fatal and will be logged but not raised.
+
+    Args:
+        path: Agent path (e.g., /code-reviewer)
+        agent_card: AgentCard Pydantic model instance
+        agent_card_dict: Agent card as dictionary for scanning
+
+    Returns:
+        bool: True if agent should remain enabled, False if disabled due to scan
+    """
+    from ..services.agent_scanner import agent_scanner_service
+    from ..repositories.factory import get_search_repository
+
+    scan_config = agent_scanner_service.get_scan_config()
+    if not (scan_config.enabled and scan_config.scan_on_registration):
+        return True  # Agent remains enabled
+
+    logger.info(f"Running A2A security scan for newly registered agent: {path}")
+
+    try:
+        # Run the security scan
+        scan_result = await agent_scanner_service.scan_agent(
+            agent_card=agent_card_dict,
+            agent_path=path,
+            analyzers=scan_config.analyzers,
+            api_key=scan_config.llm_api_key,
+            timeout=scan_config.scan_timeout_seconds,
+        )
+
+        # Handle unsafe agents
+        if not scan_result.is_safe:
+            logger.warning(
+                f"Agent {path} failed security scan. "
+                f"Critical: {scan_result.critical_issues}, High: {scan_result.high_severity}"
+            )
+
+            # Add security-pending tag if configured
+            if scan_config.add_security_pending_tag:
+                current_tags = agent_card.tags or []
+                if "security-pending" not in current_tags:
+                    current_tags.append("security-pending")
+                    agent_card.tags = current_tags
+                    # Update agent with new tags
+                    agent_info = await agent_service.get_agent_info(path)
+                    if agent_info:
+                        updated_card = agent_info.model_dump()
+                        updated_card["tags"] = current_tags
+                        from ..schemas.agent_models import AgentCard as AgentCardModel
+
+                        await agent_service.register_agent(AgentCardModel(**updated_card))
+                    logger.info(f"Added 'security-pending' tag to agent {path}")
+
+            # Disable agent if configured
+            if scan_config.block_unsafe_agents:
+                await agent_service.toggle_agent(path, False)
+                logger.warning(f"Disabled agent {path} due to failed security scan")
+
+                # Update search index with disabled state
+                search_repo = get_search_repository()
+                await search_repo.index_agent(path, agent_card_dict, is_enabled=False)
+                return False  # Agent disabled
+
+        else:
+            logger.info(f"Agent {path} passed security scan")
+
+        return True  # Agent remains enabled
+
+    except Exception as e:
+        logger.error(f"Failed to run security scan for agent {path}: {e}")
+        # Non-fatal error - agent is registered but not scanned
+        return True  # Agent remains enabled on scan error
+
+
+class RatingRequest(BaseModel):
+    rating: int
 
 
 def _normalize_path(
@@ -113,6 +214,45 @@ def _check_agent_permission(
         )
 
 
+def _has_delete_agent_permission(user_context: Dict[str, Any], agent_path: str) -> bool:
+    """
+    Check if user has permission to delete an agent.
+
+    Permission hierarchy:
+    1. Admin users can delete any agent
+    2. Users with delete_agent UI permission for "all" can delete any agent
+    3. Users with delete_agent UI permission for the specific agent path can delete it
+
+    Note: Agent ownership is checked separately in the delete endpoint.
+
+    Args:
+        user_context: User context from auth containing is_admin and ui_permissions
+        agent_path: Path of the agent to delete (e.g., "/code-reviewer")
+
+    Returns:
+        bool: True if user has delete permission, False otherwise
+    """
+    # Admin users can delete any agent
+    if user_context.get("is_admin", False):
+        return True
+
+    # Check delete_agent UI permission
+    ui_permissions = user_context.get("ui_permissions", {})
+    delete_perms = ui_permissions.get("delete_agent", [])
+
+    # "all" grants permission to delete any agent
+    if "all" in delete_perms:
+        return True
+
+    # Check if user has permission for this specific agent path
+    # Normalize path for comparison (remove leading slash if present)
+    normalized_path = agent_path.lstrip("/")
+    if agent_path in delete_perms or normalized_path in delete_perms:
+        return True
+
+    return False
+
+
 def _filter_agents_by_access(
     agents: List[AgentCard],
     user_context: Dict[str, Any],
@@ -150,7 +290,7 @@ def _filter_agents_by_access(
             accessible.append(agent)
             continue
 
-        if agent.visibility == "private":
+        if agent.visibility == "internal":
             if agent.registered_by == username:
                 accessible.append(agent)
             continue
@@ -166,6 +306,7 @@ def _filter_agents_by_access(
 
 @router.post("/agents/register")
 async def register_agent(
+    http_request: Request,
     request: AgentRegistrationRequest,
     user_context: Annotated[dict, Depends(nginx_proxied_auth)],
 ):
@@ -184,6 +325,9 @@ async def register_agent(
     Raises:
         HTTPException: 409 if path exists, 422 if validation fails, 403 if unauthorized
     """
+    # Set audit action for agent registration
+    set_audit_action(http_request, "create", "agent", resource_id=request.path, description=f"Register agent {request.name}")
+    
     ui_permissions = user_context.get("ui_permissions", {})
     publish_permissions = ui_permissions.get("publish_agent", [])
 
@@ -201,7 +345,7 @@ async def register_agent(
 
     path = _normalize_path(request.path, request.name)
 
-    if agent_service.get_agent_info(path):
+    if await agent_service.get_agent_info(path):
         logger.error(f"Agent registration failed: path '{path}' already exists")
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
@@ -264,7 +408,7 @@ async def register_agent(
             detail=f"Invalid agent card: {str(e)}",
         )
 
-    success = agent_service.register_agent(agent_card)
+    success = await agent_service.register_agent(agent_card)
 
     if not success:
         return JSONResponse(
@@ -290,6 +434,12 @@ async def register_agent(
         f"by user '{user_context['username']}'"
     )
 
+    # Agent security scanning if enabled
+    agent_card_dict = agent_card.model_dump()
+    is_enabled = await _perform_agent_security_scan_on_registration(
+        path, agent_card, agent_card_dict
+    )
+
     return JSONResponse(
         status_code=status.HTTP_201_CREATED,
         content={
@@ -312,6 +462,7 @@ async def register_agent(
 
 @router.get("/agents")
 async def list_agents(
+    request: Request,
     query: Optional[str] = Query(None, description="Search query string"),
     enabled_only: bool = Query(False, description="Show only enabled agents"),
     visibility: Optional[str] = Query(None, description="Filter by visibility"),
@@ -329,15 +480,23 @@ async def list_agents(
     Returns:
         List of agent info objects
     """
-    # CRITICAL DIAGNOSTIC: Log user_context received by endpoint (for comparison with /servers)
-    logger.debug(f"[GET_AGENTS_DEBUG] Received user_context: {user_context}")
-    logger.debug(f"[GET_AGENTS_DEBUG] user_context type: {type(user_context)}")
-    if user_context:
-        logger.debug(f"[GET_AGENTS_DEBUG] Username: {user_context.get('username', 'NOT PRESENT')}")
-        logger.debug(f"[GET_AGENTS_DEBUG] Scopes: {user_context.get('scopes', 'NOT PRESENT')}")
-        logger.debug(f"[GET_AGENTS_DEBUG] Auth method: {user_context.get('auth_method', 'NOT PRESENT')}")
+    # Set audit action for agent list
+    set_audit_action(request, "list", "agent", description="List all agents")
+    
+    # CRITICAL DIAGNOSTIC: Log that we reached this endpoint
+    logger.info(f"[GET_AGENTS_ENTRY] GET /api/agents called from {get_client_ip(request)}")
+    logger.info(f"[GET_AGENTS_ENTRY] Request headers: {dict(request.headers)}")
 
-    all_agents = agent_service.get_all_agents()
+    # CRITICAL DIAGNOSTIC: Log user_context received by endpoint (for comparison with /servers)
+    logger.info(f"[GET_AGENTS_DEBUG] Received user_context: {user_context}")
+    logger.info(f"[GET_AGENTS_DEBUG] user_context type: {type(user_context)}")
+    if user_context:
+        logger.info(f"[GET_AGENTS_DEBUG] Username: {user_context.get('username', 'NOT PRESENT')}")
+        logger.info(f"[GET_AGENTS_DEBUG] Scopes: {user_context.get('scopes', 'NOT PRESENT')}")
+        logger.info(f"[GET_AGENTS_DEBUG] Auth method: {user_context.get('auth_method', 'NOT PRESENT')}")
+        logger.info(f"[GET_AGENTS_DEBUG] Accessible agents: {user_context.get('accessible_agents', 'NOT PRESENT')}")
+
+    all_agents = await agent_service.get_all_agents()
 
     accessible_agents = _filter_agents_by_access(all_agents, user_context)
 
@@ -376,6 +535,8 @@ async def list_agents(
                 provider=provider_name,
                 streaming=streaming,
                 trust_level=agent.trust_level,
+                sync_metadata=agent.sync_metadata,
+                registered_by=agent.registered_by,
             )
             filtered_agents.append(agent_info)
 
@@ -390,50 +551,9 @@ async def list_agents(
     }
 
 
-@router.get("/agents/{path:path}")
-async def get_agent(
-    path: str,
-    user_context: Annotated[dict, Depends(nginx_proxied_auth)],
-):
-    """
-    Get a single agent by path.
 
-    Public agents are visible without special permissions.
-    Private and group-restricted agents require authorization.
-
-    Args:
-        path: Agent path
-        user_context: Authenticated user context
-
-    Returns:
-        Complete agent card
-
-    Raises:
-        HTTPException: 404 if not found, 403 if not authorized
-    """
-    path = _normalize_path(path)
-
-    agent_card = agent_service.get_agent_info(path)
-    if not agent_card:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Agent not found at path '{path}'",
-        )
-
-    accessible = _filter_agents_by_access([agent_card], user_context)
-
-    if not accessible:
-        logger.warning(
-            f"User {user_context['username']} attempted to access agent {path} "
-            f"without permission"
-        )
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have access to this agent",
-        )
-
-    return agent_card.model_dump()
-
+# IMPORTANT: Specific routes with path suffixes (/health, /rate, /rating, /toggle)
+# must come BEFORE catch-all {path:path} routes to prevent FastAPI from matching them incorrectly
 
 @router.post("/agents/{path:path}/health")
 async def check_agent_health(
@@ -443,7 +563,7 @@ async def check_agent_health(
     """Perform a live /ping health check against an agent endpoint."""
     path = _normalize_path(path)
 
-    agent_card = agent_service.get_agent_info(path)
+    agent_card = await agent_service.get_agent_info(path)
     if not agent_card:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -513,8 +633,209 @@ async def check_agent_health(
     }
 
 
+@router.post("/agents/{path:path}/rate")
+async def rate_agent(
+    request: Request,
+    path: str,
+    rating_request: RatingRequest,
+    user_context: Annotated[dict, Depends(nginx_proxied_auth)],
+):
+    """Save integer ratings to agent card."""
+    # Set audit action for agent rating
+    set_audit_action(request, "rate", "agent", resource_id=path, description=f"Rate agent with {rating_request.rating}")
+    
+    path = _normalize_path(path)
+
+    agent_card = await agent_service.get_agent_info(path)
+    if not agent_card:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Agent not found at path '{path}'",
+        )
+
+    accessible = _filter_agents_by_access([agent_card], user_context)
+    if not accessible:
+        logger.warning(
+            f"User {user_context['username']} attempted to rate agent {path} without permission"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have access to this agent",
+        )
+
+    try:
+        avg_rating = await agent_service.update_rating(path, user_context["username"], rating_request.rating)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+    except Exception as e:
+        logger.error(f"Unexpected error updating rating: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to save rating",
+        )
+
+    return {
+        "message": "Rating added successfully",
+        "average_rating": avg_rating,
+    }
+
+
+@router.get("/agents/{path:path}/rating")
+async def get_agent_rating(
+    path: str,
+    user_context: Annotated[dict, Depends(nginx_proxied_auth)],
+):
+    """Get agent rating information."""
+    path = _normalize_path(path)
+
+    agent_card = await agent_service.get_agent_info(path)
+    if not agent_card:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Agent not found at path '{path}'",
+        )
+
+    accessible = _filter_agents_by_access([agent_card], user_context)
+    if not accessible:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have access to this agent",
+        )
+    
+    return {
+        "num_stars": agent_card.num_stars,
+        "rating_details": agent_card.rating_details,
+    }
+
+
+@router.post("/agents/{path:path}/toggle")
+async def toggle_agent(
+    request: Request,
+    path: str,
+    enabled: bool,
+    user_context: Annotated[dict, Depends(nginx_proxied_auth)],
+):
+    """
+    Enable or disable an agent.
+
+    Requires toggle_service permission for the agent.
+
+    Args:
+        path: Agent path
+        enabled: New enabled state
+        user_context: Authenticated user context
+
+    Returns:
+        Updated agent status
+
+    Raises:
+        HTTPException: 404 if not found, 403 if unauthorized
+    """
+    # Set audit action for agent toggle
+    set_audit_action(request, "toggle", "agent", resource_id=path, description=f"Toggle agent to {enabled}")
+    
+    path = _normalize_path(path)
+
+    agent_card = await agent_service.get_agent_info(path)
+    if not agent_card:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Agent not found at path '{path}'",
+        )
+
+    _check_agent_permission("toggle_service", agent_card.name, user_context)
+
+    success = await agent_service.toggle_agent(path, enabled)
+
+    if not success:
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"detail": "Failed to toggle agent state"},
+        )
+
+    from ..search.service import faiss_service
+
+    await faiss_service.add_or_update_entity(
+        path,
+        agent_card.model_dump(),
+        "a2a_agent",
+        enabled,
+    )
+
+    logger.info(
+        f"Agent '{agent_card.name}' ({path}) toggled to {enabled} by user "
+        f"'{user_context['username']}'"
+    )
+
+    return {
+        "message": f"Agent {'enabled' if enabled else 'disabled'} successfully",
+        "path": path,
+        "is_enabled": enabled,
+    }
+
+
+@router.get("/agents/{path:path}")
+async def get_agent(
+    request: Request,
+    path: str,
+    user_context: Annotated[dict, Depends(nginx_proxied_auth)],
+):
+    """
+    Get a single agent by path.
+
+    Public agents are visible without special permissions.
+    Private and group-restricted agents require authorization.
+
+    Args:
+        request: HTTP request object
+        path: Agent path
+        user_context: Authenticated user context
+
+    Returns:
+        Complete agent card
+
+    Raises:
+        HTTPException: 404 if not found, 403 if not authorized
+    """
+    path = _normalize_path(path)
+    
+    # Set audit action for agent read
+    set_audit_action(request, "read", "agent", resource_id=path, description=f"Read agent {path}")
+
+    agent_card = await agent_service.get_agent_info(path)
+    if not agent_card:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Agent not found at path '{path}'",
+        )
+
+    accessible = _filter_agents_by_access([agent_card], user_context)
+
+    if not accessible:
+        logger.warning(
+            f"User {user_context['username']} attempted to access agent {path} "
+            f"without permission"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have access to this agent",
+        )
+
+    return agent_card.model_dump()
+
+
+
+
+
+
+
+
 @router.put("/agents/{path:path}")
 async def update_agent(
+    http_request: Request,
     path: str,
     request: AgentRegistrationRequest,
     user_context: Annotated[dict, Depends(nginx_proxied_auth)],
@@ -536,9 +857,12 @@ async def update_agent(
     Raises:
         HTTPException: 404 if not found, 403 if unauthorized
     """
+    # Set audit action for agent update
+    set_audit_action(http_request, "update", "agent", resource_id=path, description=f"Update agent {request.name}")
+    
     path = _normalize_path(path)
 
-    existing_agent = agent_service.get_agent_info(path)
+    existing_agent = await agent_service.get_agent_info(path)
     if not existing_agent:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -604,7 +928,7 @@ async def update_agent(
             detail=f"Invalid agent card: {str(e)}",
         )
 
-    success = agent_service.update_agent(path, updated_agent)
+    success = await agent_service.update_agent(path, updated_agent)
 
     if not success:
         return JSONResponse(
@@ -632,13 +956,14 @@ async def update_agent(
 
 @router.delete("/agents/{path:path}")
 async def delete_agent(
+    request: Request,
     path: str,
     user_context: Annotated[dict, Depends(nginx_proxied_auth)],
 ):
     """
     Delete an agent from the registry.
 
-    Requires admin permission or agent ownership.
+    Requires admin permission, delete_agent UI permission, or agent ownership.
 
     Args:
         path: Agent path
@@ -650,28 +975,45 @@ async def delete_agent(
     Raises:
         HTTPException: 404 if not found, 403 if unauthorized
     """
+    # Set audit action for agent deletion
+    set_audit_action(request, "delete", "agent", resource_id=path, description=f"Delete agent at {path}")
+    
     path = _normalize_path(path)
 
-    existing_agent = agent_service.get_agent_info(path)
+    existing_agent = await agent_service.get_agent_info(path)
     if not existing_agent:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Agent not found at path '{path}'",
         )
 
-    if not user_context["is_admin"] and existing_agent.registered_by != user_context[
-        "username"
-    ]:
+    # Block deletion of federated (read-only) agents from peer registries
+    sync_metadata = existing_agent.sync_metadata or {}
+    if sync_metadata.get("is_federated") or sync_metadata.get("is_read_only"):
+        source_peer = sync_metadata.get("source_peer_id", "unknown peer registry")
+        logger.warning(
+            f"User {user_context['username']} attempted to delete federated agent {path} "
+            f"from {source_peer}"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Agent '{path}' is synced from {source_peer} and cannot be deleted locally. "
+            f"Delete this agent from its source registry, or remove the peer federation.",
+        )
+
+    # Check delete permission: admin, delete_agent permission, or owner
+    if not _has_delete_agent_permission(user_context, path) and \
+       existing_agent.registered_by != user_context["username"]:
         logger.warning(
             f"User {user_context['username']} attempted to delete agent {path} "
             f"without permission"
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only admins or agent owners can delete agents",
+            detail="Only admins, agent owners, or users with delete_agent permission can delete agents",
         )
 
-    success = agent_service.remove_agent(path)
+    success = await agent_service.remove_agent(path)
 
     if not success:
         return JSONResponse(
@@ -693,66 +1035,6 @@ async def delete_agent(
     )
 
 
-@router.post("/agents/{path:path}/toggle")
-async def toggle_agent(
-    path: str,
-    enabled: bool,
-    user_context: Annotated[dict, Depends(nginx_proxied_auth)],
-):
-    """
-    Enable or disable an agent.
-
-    Requires toggle_service permission for the agent.
-
-    Args:
-        path: Agent path
-        enabled: New enabled state
-        user_context: Authenticated user context
-
-    Returns:
-        Updated agent status
-
-    Raises:
-        HTTPException: 404 if not found, 403 if unauthorized
-    """
-    path = _normalize_path(path)
-
-    agent_card = agent_service.get_agent_info(path)
-    if not agent_card:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Agent not found at path '{path}'",
-        )
-
-    _check_agent_permission("toggle_service", agent_card.name, user_context)
-
-    success = agent_service.toggle_agent(path, enabled)
-
-    if not success:
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"detail": "Failed to toggle agent state"},
-        )
-
-    from ..search.service import faiss_service
-
-    await faiss_service.add_or_update_entity(
-        path,
-        agent_card.model_dump(),
-        "a2a_agent",
-        enabled,
-    )
-
-    logger.info(
-        f"Agent '{agent_card.name}' ({path}) toggled to {enabled} by user "
-        f"'{user_context['username']}'"
-    )
-
-    return {
-        "message": f"Agent {'enabled' if enabled else 'disabled'} successfully",
-        "path": path,
-        "is_enabled": enabled,
-    }
 
 
 @router.post("/agents/discover")
@@ -789,7 +1071,7 @@ async def discover_agents_by_skills(
         f"User {user_context['username']} discovering agents with skills: {skills}"
     )
 
-    all_agents = agent_service.get_all_agents()
+    all_agents = await agent_service.get_all_agents()
     accessible_agents = _filter_agents_by_access(all_agents, user_context)
 
     matched_agents = []
@@ -869,16 +1151,18 @@ async def discover_agents_semantic(
     query: str,
     max_results: int = Query(10, ge=1, le=100),
     user_context: Annotated[dict, Depends(nginx_proxied_auth)] = None,
+    search_repo: SearchRepositoryBase = Depends(get_search_repo),
 ):
     """
     Discover agents using natural language semantic search.
 
-    Uses FAISS vector search to find agents matching the query intent.
+    Uses search repository (FAISS or DocumentDB) to find agents matching the query intent.
 
     Args:
         query: Natural language query describing needed capabilities
         max_results: Maximum number of results
         user_context: Authenticated user context
+        search_repo: Search repository dependency
 
     Returns:
         List of matching agents with relevance scores
@@ -896,17 +1180,17 @@ async def discover_agents_semantic(
         f"User {user_context['username']} semantic search for agents: {query}"
     )
 
-    from ..search.service import faiss_service
-
     try:
-        results = await faiss_service.search_entities(
+        search_results = await search_repo.search(
             query=query,
             entity_types=["a2a_agent"],
-            enabled_only=True,
             max_results=max_results,
         )
 
-        all_agents = agent_service.get_all_agents()
+        # Extract agents from search results
+        results = search_results.get("agents", [])
+
+        all_agents = await agent_service.get_all_agents()
         agent_map = {agent.path: agent for agent in all_agents}
 
         accessible_results = []
@@ -918,27 +1202,11 @@ async def discover_agents_semantic(
             if not _filter_agents_by_access([agent_card], user_context):
                 continue
 
-            agent_info = AgentInfo(
-                name=agent_card.name,
-                description=agent_card.description,
-                path=agent_card.path,
-                url=str(agent_card.url),
-                tags=agent_card.tags,
-                skills=[s.name for s in agent_card.skills],
-                num_skills=len(agent_card.skills),
-                num_stars=agent_card.num_stars,
-                is_enabled=True,
-                provider=agent_card.provider,
-                streaming=agent_card.streaming,
-                trust_level=agent_card.trust_level,
-            )
+            # Return full agent card with relevance score
+            agent_data = agent_card.model_dump()
+            agent_data["relevance_score"] = result.get("relevance_score", 0.0)
 
-            accessible_results.append(
-                {
-                    **agent_info.model_dump(),
-                    "score": result.get("relevance_score", 0.0),
-                }
-            )
+            accessible_results.append(agent_data)
 
         logger.info(
             f"Semantic search returned {len(accessible_results)} agents for query: {query}"
@@ -954,4 +1222,152 @@ async def discover_agents_semantic(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Semantic search failed",
+        )
+
+
+@router.get("/agents/{path:path}/security-scan")
+async def get_agent_security_scan(
+    path: str,
+    user_context: Annotated[dict, Depends(nginx_proxied_auth)],
+):
+    """
+    Get security scan results for an A2A agent.
+
+    Returns the latest security scan results for the specified agent,
+    including threat analysis, severity levels, and detailed findings
+    from YARA, specification validation, and heuristic analyzers.
+
+    **Authentication:** JWT Bearer token or session cookie
+    **Authorization:** Requires admin privileges or access to the agent
+
+    **Path Parameters:**
+    - `path` (required): Agent path (e.g., /code-reviewer)
+
+    **Response:**
+    Returns security scan results with analysis_results and findings.
+
+    **Example:**
+    ```bash
+    curl -X GET http://localhost/api/agents/code-reviewer/security-scan \\
+      --cookie-jar .cookies --cookie .cookies
+    ```
+    """
+    if not path.startswith("/"):
+        path = "/" + path
+
+    # Check if agent exists
+    agent_info = await agent_service.get_agent_info(path)
+    if not agent_info:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Agent not found at path '{path}'",
+        )
+
+    # Check user permissions
+    if not user_context["is_admin"]:
+        # Check if user has access to this agent (similar to server access check)
+        # For now, allow all authenticated users to view agent scan results
+        # TODO: Implement agent-specific access control if needed
+        pass
+
+    # Get scan results
+    from ..services.agent_scanner import agent_scanner_service
+
+    scan_result = await agent_scanner_service.get_scan_result(path)
+    if not scan_result:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No security scan results found for agent '{path}'. "
+            "The agent may not have been scanned yet.",
+        )
+
+    return scan_result
+
+
+@router.post("/agents/{path:path}/rescan")
+async def rescan_agent(
+    path: str,
+    user_context: Annotated[dict, Depends(nginx_proxied_auth)],
+):
+    """
+    Trigger a manual security scan for an A2A agent.
+
+    Initiates a new security scan for the specified agent and returns
+    the results. This endpoint is useful for re-scanning agents after
+    updates or for on-demand security assessments.
+
+    **Authentication:** JWT Bearer token or session cookie
+    **Authorization:** Requires admin privileges
+
+    **Path Parameters:**
+    - `path` (required): Agent path (e.g., /code-reviewer)
+
+    **Response:**
+    Returns the newly generated security scan results.
+
+    **Example:**
+    ```bash
+    curl -X POST http://localhost/api/agents/code-reviewer/rescan \\
+      --cookie-jar .cookies --cookie .cookies
+    ```
+    """
+    # Only admins can trigger manual scans
+    if not user_context["is_admin"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators can trigger security scans",
+        )
+
+    if not path.startswith("/"):
+        path = "/" + path
+
+    # Check if agent exists
+    agent_info = await agent_service.get_agent_info(path)
+    if not agent_info:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Agent not found at path '{path}'",
+        )
+
+    # Get agent card from agent info
+    agent_card_dict = agent_info.model_dump()
+
+    logger.info(
+        f"Manual security scan requested by user '{user_context.get('username')}' "
+        f"for agent '{path}'"
+    )
+
+    try:
+        # Trigger security scan
+        from ..services.agent_scanner import agent_scanner_service
+
+        scan_result = await agent_scanner_service.scan_agent(
+            agent_card=agent_card_dict,
+            agent_path=path,
+            analyzers=None,  # Use default analyzers from config
+            api_key=None,  # Use default API key from config
+            timeout=None,  # Use default timeout from config
+        )
+
+        # Return the scan result data
+        return {
+            "agent_path": scan_result.agent_path,
+            "agent_url": scan_result.agent_url,
+            "scan_timestamp": scan_result.scan_timestamp,
+            "is_safe": scan_result.is_safe,
+            "critical_issues": scan_result.critical_issues,
+            "high_severity": scan_result.high_severity,
+            "medium_severity": scan_result.medium_severity,
+            "low_severity": scan_result.low_severity,
+            "analyzers_used": scan_result.analyzers_used,
+            "scan_failed": scan_result.scan_failed,
+            "error_message": scan_result.error_message,
+            "output_file": scan_result.output_file,
+        }
+
+    except Exception as e:
+        logger.error(f"Manual security scan failed for agent '{path}': {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Security scan failed: {str(e)}",
         )

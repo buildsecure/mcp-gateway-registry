@@ -246,9 +246,6 @@ variable "alarm_email" {
 }
 
 # EFS Configuration
-# Note: 'bursting' mode is recommended for most workloads and is FREE.
-# It provides up to 100 MiB/s burst throughput, which is sufficient for registry operations.
-# 'provisioned' mode costs $6/MiB/s-month and should only be used for proven high-throughput needs.
 variable "efs_throughput_mode" {
   description = "Throughput mode for EFS (bursting or provisioned)"
   type        = string
@@ -289,4 +286,290 @@ variable "route53_zone_id" {
   description = "Route53 hosted zone ID (required if create_route53_record is true)"
   type        = string
   default     = ""
+}
+
+
+# Embeddings Configuration
+variable "embeddings_provider" {
+  description = "Embeddings provider: 'sentence-transformers' for local models or 'litellm' for API-based models"
+  type        = string
+  default     = "sentence-transformers"
+  validation {
+    condition     = contains(["sentence-transformers", "litellm"], var.embeddings_provider)
+    error_message = "Embeddings provider must be either 'sentence-transformers' or 'litellm'."
+  }
+}
+
+variable "embeddings_model_name" {
+  description = "Name of the embeddings model to use (e.g., 'all-MiniLM-L6-v2' for sentence-transformers, 'openai/text-embedding-ada-002' for litellm)"
+  type        = string
+  default     = "all-MiniLM-L6-v2"
+}
+
+variable "embeddings_model_dimensions" {
+  description = "Dimension of the embeddings model (e.g., 384 for MiniLM, 1536 for OpenAI/Titan)"
+  type        = number
+  default     = 384
+  validation {
+    condition     = var.embeddings_model_dimensions > 0
+    error_message = "Embeddings model dimensions must be greater than 0."
+  }
+}
+
+variable "embeddings_aws_region" {
+  description = "AWS region for Bedrock embeddings (only used when embeddings_provider is 'litellm' with Bedrock)"
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "embeddings_api_key" {
+  description = "API key for embeddings provider (OpenAI, Anthropic, etc.). Only used when embeddings_provider is 'litellm'. Leave empty for Bedrock (uses IAM)."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+
+# Keycloak Admin Credentials (for Management API)
+variable "keycloak_admin_password" {
+  description = "Keycloak admin password for Management API user/group operations"
+  type        = string
+  sensitive   = true
+}
+
+# =============================================================================
+# SESSION COOKIE SECURITY CONFIGURATION
+# =============================================================================
+
+variable "session_cookie_secure" {
+  description = "Enable secure flag on session cookies (HTTPS-only transmission). Set to true in production with HTTPS."
+  type        = bool
+  default     = true
+}
+
+variable "session_cookie_domain" {
+  description = "Domain for session cookies (e.g., '.example.com' for cross-subdomain sharing). Leave empty for single-domain deployments (cookie scoped to exact host only)."
+  type        = string
+  default     = ""
+}
+
+# Security Scanning Configuration
+variable "security_scan_enabled" {
+  description = "Enable/disable security scanning for MCP servers during registration"
+  type        = bool
+  default     = true
+}
+
+variable "security_scan_on_registration" {
+  description = "Automatically scan servers when they are registered"
+  type        = bool
+  default     = true
+}
+
+variable "security_block_unsafe_servers" {
+  description = "Block (disable) servers that fail security scans"
+  type        = bool
+  default     = true
+}
+
+variable "security_analyzers" {
+  description = "Comma-separated list of analyzers to use for security scanning (available: yara, llm, api)"
+  type        = string
+  default     = "yara"
+}
+
+variable "security_scan_timeout" {
+  description = "Security scan timeout in seconds"
+  type        = number
+  default     = 60
+}
+
+variable "security_add_pending_tag" {
+  description = "Add 'security-pending' tag to servers that fail security scan"
+  type        = bool
+  default     = true
+}
+
+# =============================================================================
+# DOCUMENTDB CONFIGURATION (from upstream v1.0.9)
+# =============================================================================
+
+variable "storage_backend" {
+  description = "Storage backend to use: 'file' or 'documentdb'"
+  type        = string
+  default     = "file"
+  validation {
+    condition     = contains(["file", "documentdb"], var.storage_backend)
+    error_message = "Storage backend must be either 'file' or 'documentdb'."
+  }
+}
+
+variable "documentdb_endpoint" {
+  description = "DocumentDB cluster endpoint (required when storage_backend is 'documentdb')"
+  type        = string
+  default     = ""
+}
+
+variable "documentdb_database" {
+  description = "DocumentDB database name"
+  type        = string
+  default     = "mcp_registry"
+}
+
+variable "documentdb_namespace" {
+  description = "DocumentDB namespace for collections"
+  type        = string
+  default     = "default"
+}
+
+variable "documentdb_use_tls" {
+  description = "Use TLS for DocumentDB connections"
+  type        = bool
+  default     = true
+}
+
+variable "documentdb_use_iam" {
+  description = "Use IAM authentication for DocumentDB"
+  type        = bool
+  default     = false
+}
+
+variable "documentdb_credentials_secret_arn" {
+  description = "ARN of the Secrets Manager secret containing DocumentDB credentials"
+  type        = string
+  default     = ""
+}
+
+# =============================================================================
+# CLOUDFRONT CONFIGURATION (CloudFront HTTPS Support feature)
+# =============================================================================
+
+variable "enable_cloudfront" {
+  description = "Whether CloudFront is enabled (adds CloudFront prefix list to ALB security group)"
+  type        = bool
+  default     = false
+}
+
+variable "cloudfront_prefix_list_name" {
+  description = "Name of the managed prefix list for CloudFront origin-facing IPs"
+  type        = string
+  default     = "com.amazonaws.global.cloudfront.origin-facing"
+}
+
+variable "additional_server_names" {
+  description = "Additional server names for nginx (space-separated). Used in dual-mode to accept both CloudFront and custom domain requests."
+  type        = string
+  default     = ""
+}
+
+
+# HTTPS Configuration
+variable "enable_https" {
+  description = "Whether to enable HTTPS listener on ALB. Set to true when certificate_arn is provided."
+  type        = bool
+  default     = false
+}
+
+# =============================================================================
+# MICROSOFT ENTRA ID CONFIGURATION
+# =============================================================================
+
+variable "entra_enabled" {
+  description = "Enable Microsoft Entra ID as authentication provider"
+  type        = bool
+  default     = false
+}
+
+variable "entra_tenant_id" {
+  description = "Azure AD Tenant ID (Directory/tenant ID from Azure Portal)"
+  type        = string
+  default     = ""
+}
+
+variable "entra_client_id" {
+  description = "Entra ID Application (client) ID"
+  type        = string
+  default     = ""
+}
+
+variable "entra_client_secret" {
+  description = "Entra ID Client Secret (Application secret value)"
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "registry_static_token_auth_enabled" {
+  description = "Enable static token auth for Registry API (IdP-independent access using REGISTRY_API_TOKEN)"
+  type        = bool
+  default     = false
+}
+
+variable "registry_api_token" {
+  description = "Static API key for network-trusted mode. Must match the Bearer token value sent by clients."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+# =============================================================================
+# FEDERATION CONFIGURATION (Peer-to-Peer Registry Sync)
+# =============================================================================
+
+variable "registry_id" {
+  description = "Unique identifier for this registry instance in federation."
+  type        = string
+  default     = ""
+}
+
+variable "federation_static_token_auth_enabled" {
+  description = "Enable static token auth for Federation API endpoints."
+  type        = bool
+  default     = false
+}
+
+variable "federation_static_token" {
+  description = "Static token for Federation API access."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "federation_encryption_key" {
+  description = "Fernet encryption key for storing federation tokens in MongoDB."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+# =============================================================================
+# AUDIT LOGGING CONFIGURATION
+# =============================================================================
+
+variable "audit_log_enabled" {
+  description = "Enable audit logging for all API and MCP requests."
+  type        = bool
+  default     = true
+}
+
+variable "audit_log_ttl_days" {
+  description = "Audit log retention period in days."
+  type        = number
+  default     = 7
+}
+
+# =============================================================================
+# DEPLOYMENT MODE CONFIGURATION
+# =============================================================================
+
+variable "deployment_mode" {
+  description = "Controls how the registry integrates with the gateway/nginx. 'with-gateway' for full integration, 'registry-only' for catalog-only mode."
+  type        = string
+  default     = "with-gateway"
+}
+
+variable "registry_mode" {
+  description = "Controls which features are enabled (informational - for UI feature flags). Options: 'full', 'skills-only', 'mcp-servers-only', 'agents-only'."
+  type        = string
+  default     = "full"
 }

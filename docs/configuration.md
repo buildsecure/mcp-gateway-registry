@@ -25,7 +25,7 @@ This document provides a comprehensive reference for all configuration files in 
 
 The MCP Gateway Registry supports multiple authentication providers. Choose one by setting the `AUTH_PROVIDER` environment variable:
 
-- **`keycloak`**: Enterprise-grade open-source identity and access management with individual agent audit trails
+- **`keycloak`**: Open-source identity and access management with individual agent audit trails
 - **`cognito`**: Amazon managed authentication service
 
 Based on your selection, configure the corresponding provider-specific variables below.
@@ -105,6 +105,59 @@ cat keycloak/setup/keycloak-client-secrets.txt
 | `COGNITO_CLIENT_SECRET` | Amazon Cognito App Client Secret | `85ps32t55df39hm61k966fqjurj...` | ✅ |
 | `COGNITO_DOMAIN` | Cognito domain (optional) | `auto` | Optional |
 
+### Session Cookie Security Configuration
+
+**CRITICAL:** These settings control how session cookies are transmitted and shared. Incorrect configuration will cause login failures.
+
+| Variable | Description | Example | Required | Default |
+|----------|-------------|---------|----------|---------|
+| `SESSION_COOKIE_SECURE` | Enable HTTPS-only cookie transmission | `false` (localhost)<br/>`true` (production) | ✅ | `false` |
+| `SESSION_COOKIE_DOMAIN` | Cookie domain for cross-subdomain sharing | `""` (single domain)<br/>`.example.com` (cross-subdomain) | ❌ | Empty |
+
+#### SESSION_COOKIE_SECURE - Critical for Your Environment
+
+**YOU MUST SET THIS CORRECTLY OR LOGIN WILL FAIL:**
+
+**For Local Development (localhost via HTTP):**
+```bash
+SESSION_COOKIE_SECURE=false  # MUST be false
+```
+- Localhost runs over HTTP (not HTTPS)
+- Cookies with `secure=true` are ONLY sent over HTTPS
+- Setting this to `true` on localhost = **login will fail** ❌
+
+**For Production with HTTPS:**
+```bash
+SESSION_COOKIE_SECURE=true  # MUST be true
+```
+- Production deployments use HTTPS
+- Cookies must have `secure=true` to prevent session hijacking
+- Setting this to `false` in production = **security vulnerability** ❌
+
+#### SESSION_COOKIE_DOMAIN - When to Set This
+
+**Most deployments should leave this EMPTY** (default behavior = safest):
+
+```bash
+SESSION_COOKIE_DOMAIN=  # Empty string or unset
+```
+
+**Only set this if you need cross-subdomain authentication:**
+
+| Deployment Type | Example Domains | SESSION_COOKIE_DOMAIN |
+|----------------|-----------------|----------------------|
+| **Single domain** | `mcpgateway.ddns.net` | `""` (empty) |
+| **Cross-subdomain** | `auth.example.com`<br/>`registry.example.com` | `.example.com` |
+| **Multi-level domains** | `registry.region-1.corp.company.internal` | `.corp.company.internal` |
+
+**Important Security Notes:**
+- Empty domain = cookie scoped to exact host only (safest)
+- Set domain only when you control ALL subdomains
+- Never set to public suffixes (`.com`, `.net`, `.ddns.net`)
+- Domain must start with a dot (`.example.com`)
+
+**See Also:** [Cookie Security Design Documentation](design/cookie-security-design.md) for detailed security analysis and deployment scenarios.
+
 ### Optional Variables
 
 | Variable | Description | Example | Default |
@@ -112,9 +165,144 @@ cat keycloak/setup/keycloak-client-secrets.txt
 | `AUTH_SERVER_URL` | Internal auth server URL | `http://auth-server:8888` | - |
 | `AUTH_SERVER_EXTERNAL_URL` | External auth server URL | `https://mcpgateway.ddns.net` | - |
 | `SECRET_KEY` | Application secret key | Auto-generated if not provided | Auto-generated |
-| `ATLASSIAN_AUTH_TOKEN` | Atlassian OAuth token | Auto-populated from credentials | - |
 | `SRE_GATEWAY_AUTH_TOKEN` | SRE Gateway auth token | Auto-populated from credentials | - |
 | `ANTHROPIC_API_KEY` | Anthropic API key for Claude models | `sk-ant-api03-...` | For AI functionality |
+
+### Storage Backend Configuration
+
+The MCP Gateway Registry supports three storage backends for servers, agents, and scopes management.
+
+| Variable | Description | Values | Default |
+|----------|-------------|--------|---------|
+| `STORAGE_BACKEND` | Storage backend for registry data | `file`, `mongodb-ce`, or `documentdb` | `file` |
+
+> **⚠️ DEPRECATION WARNING:** File-based storage is deprecated and will be removed in a future release. MongoDB CE is now the recommended backend for local development and testing.
+
+**Backend Options:**
+
+#### File Backend (Deprecated)
+- **Status**: **DEPRECATED** - Will be removed in a future release
+- **Migration Path**: Switch to MongoDB CE for local development or DocumentDB for production
+- **Pros**: Simple, no external dependencies, human-readable JSON files
+- **Cons**: Limited concurrent writes, no distributed access, FAISS-based vector search, **deprecated**
+
+```bash
+STORAGE_BACKEND=file  # DEPRECATED - Use mongodb-ce instead
+```
+
+**Data stored in:**
+- Servers: `~/mcp-gateway/servers/*.json`
+- Agents: `~/mcp-gateway/agents/*.json`
+- Scopes: `auth_server/scopes.yml`
+- Security scans: `~/mcp-gateway/security_scans/*.json`
+
+#### MongoDB CE Backend (Recommended for Local Development)
+- **Status**: **RECOMMENDED** for all local development and testing
+- **Best for**: Local development, feature development, testing, CI/CD pipelines
+- **Pros**: Docker-based, no cloud dependencies, replica set support, application-level vector search, production-like environment
+- **Cons**: Limited to ~10,000 documents, O(n) vector search performance (acceptable for development)
+
+```bash
+STORAGE_BACKEND=mongodb-ce
+DOCUMENTDB_HOST=mongodb       # Docker service name
+DOCUMENTDB_PORT=27017
+DOCUMENTDB_DATABASE=mcp_registry
+DOCUMENTDB_NAMESPACE=default
+DOCUMENTDB_USE_TLS=false      # No TLS for local dev
+```
+
+**MongoDB Collections Created:**
+- `mcp_servers_{namespace}` - Server definitions
+- `mcp_agents_{namespace}` - A2A agent cards
+- `mcp_scopes_{namespace}` - Authorization scopes
+- `mcp_embeddings_1536_{namespace}` - Vector embeddings (1536 dimensions)
+- `mcp_security_scans_{namespace}` - Security scan results
+- `mcp_federation_config_{namespace}` - Federation configuration
+
+**First-Time MongoDB CE Setup:**
+
+```bash
+# 1. Start MongoDB container
+docker-compose up -d mongodb
+sleep 5
+
+# 2. Initialize collections and indexes
+docker-compose up mongodb-init
+
+# 3. Verify setup
+docker exec mcp-mongodb mongosh --eval "use mcp_registry; show collections"
+
+# 4. Switch backend and restart
+export STORAGE_BACKEND=mongodb-ce
+docker-compose restart registry
+```
+
+#### DocumentDB Backend (Production, Recommended)
+- **Best for**: Production deployments, high concurrency, large-scale systems
+- **Pros**: Native HNSW vector search, distributed storage, AWS-managed, clustering support
+- **Cons**: Requires AWS infrastructure, uses AWS pricing
+
+```bash
+STORAGE_BACKEND=documentdb
+DOCUMENTDB_HOST=cluster.docdb.amazonaws.com
+DOCUMENTDB_PORT=27017
+DOCUMENTDB_DATABASE=mcp_registry
+DOCUMENTDB_NAMESPACE=production
+DOCUMENTDB_USERNAME=admin
+DOCUMENTDB_PASSWORD=<secure-password>
+DOCUMENTDB_USE_TLS=true
+DOCUMENTDB_TLS_CA_FILE=global-bundle.pem
+DOCUMENTDB_REPLICA_SET=rs0
+```
+
+**DocumentDB Collections Created:**
+Same as MongoDB CE (above), but with native HNSW vector indexes for sub-100ms semantic search.
+
+**First-Time DocumentDB Setup:**
+
+```bash
+# 1. Deploy DocumentDB cluster via Terraform
+cd terraform/aws-ecs
+terraform apply
+
+# 2. Collections and indexes are created automatically on first application startup
+
+# 3. Verify setup (from bastion host or EC2 with access)
+mongosh --host <cluster-endpoint> \
+        --username admin \
+        --password <password> \
+        --tls \
+        --tlsCAFile global-bundle.pem \
+        --eval "use mcp_registry; show collections"
+```
+
+**Important Notes:**
+- MongoDB CE uses application-level vector search (Python cosine similarity)
+- DocumentDB uses native HNSW vector indexes for production performance
+- Both backends use the same repository code (`DocumentDBServerRepository`, etc.)
+- `auth_server/scopes.yml` is no longer the source of truth when using mongodb-ce or documentdb backend
+
+**Switching Between Backends:**
+
+You can switch between backends at any time by changing `STORAGE_BACKEND`:
+
+```bash
+# Switch to file backend
+export STORAGE_BACKEND=file
+docker-compose restart registry
+
+# Switch to MongoDB CE backend
+export STORAGE_BACKEND=mongodb-ce
+docker-compose restart registry
+
+# Switch to DocumentDB backend
+export STORAGE_BACKEND=documentdb
+docker-compose restart registry
+```
+
+**For AWS ECS Deployments:** See [terraform/aws-ecs/README.md](../terraform/aws-ecs/README.md) for automated Terraform deployment with DocumentDB.
+
+**For Detailed Architecture:** See [Storage Architecture: MongoDB CE & AWS DocumentDB](design/storage-architecture-mongodb-documentdb.md) for comprehensive implementation details.
 
 ### Container Registry Configuration (Optional - for CI/CD and local builds)
 
@@ -245,13 +433,12 @@ Support for multiple OAuth provider configurations using numbered suffixes (`_1`
 | `EGRESS_OAUTH_CLIENT_SECRET_N` | OAuth client secret for provider N | `ATOAubT-N-lAzpT05RDFq9dxcVr...` | For each provider |
 | `EGRESS_OAUTH_REDIRECT_URI_N` | OAuth redirect URI for provider N | `http://localhost:8080/callback` | For each provider |
 | `EGRESS_OAUTH_SCOPE_N` | OAuth scopes for provider N | Uses provider defaults if not set | Optional |
-| `EGRESS_PROVIDER_NAME_N` | Provider name (atlassian, google, etc.) | `atlassian` | For each provider |
-| `EGRESS_MCP_SERVER_NAME_N` | MCP server name for provider N | `atlassian` | For each provider |
+| `EGRESS_PROVIDER_NAME_N` | Provider name (google, github, etc.) | `google` | For each provider |
+| `EGRESS_MCP_SERVER_NAME_N` | MCP server name for provider N | `google` | For each provider |
 
 ### Supported Providers
 
-- **Atlassian**: Confluence, Jira integration
-- **Google**: Gmail, Drive, Calendar services  
+- **Google**: Gmail, Drive, Calendar services
 - **GitHub**: Repository and issue management
 - **Microsoft**: Office 365, Teams integration
 - **Bedrock AgentCore**: AWS AgentCore services
@@ -342,7 +529,7 @@ When using Keycloak as the authentication provider, the following configuration 
 
 ### Supported Providers
 
-- **Keycloak**: Enterprise-grade open-source identity and access management
+- **Keycloak**: Open-source identity and access management
 - **Amazon Cognito**: Amazon managed authentication service
 - **GitHub**: Repository and development services (planned)
 - **Google**: Google Workspace and consumer services (planned)
@@ -371,9 +558,9 @@ When using Keycloak as the authentication provider, the following configuration 
 
 | Field | Description | Example |
 |-------|-------------|---------|
-| `auth_url` | OAuth authorization URL | `https://api.atlassian.com/ex/oauth/authorize` |
-| `token_url` | OAuth token exchange URL | `https://api.atlassian.com/ex/oauth/token` |
-| `scopes` | Default OAuth scopes | `["read:confluence-content.all", "write:confluence-content"]` |
+| `auth_url` | OAuth authorization URL | `https://accounts.google.com/o/oauth2/v2/auth` |
+| `token_url` | OAuth token exchange URL | `https://oauth2.googleapis.com/token` |
+| `scopes` | Default OAuth scopes | `["https://www.googleapis.com/auth/drive.readonly"]` |
 | `client_credentials_supported` | Whether provider supports client credentials flow | `false` |
 
 ---
@@ -420,11 +607,28 @@ When using Keycloak as the authentication provider, the following configuration 
 
 ### Common Issues
 
-1. **Missing environment variables**: Check that all required variables are set in the appropriate `.env` files
-2. **Invalid credentials**: Verify OAuth client IDs and secrets with providers
-3. **Network connectivity**: Ensure firewall rules allow OAuth callback URLs
-4. **Token expiration**: Use the credential refresh scripts to update expired tokens
-5. **Scope mismatches**: Verify requested OAuth scopes match provider configurations
+1. **Login redirects back to login page**
+   - **Most Common Cause:** `SESSION_COOKIE_SECURE=true` but accessing via HTTP
+   - **Solution for localhost:** Set `SESSION_COOKIE_SECURE=false` in `.env`
+   - **Solution for production:** Ensure HTTPS is properly configured
+   - **Check:** Browser dev tools → Application → Cookies (cookie should be present)
+   - **Check:** Server logs for `Auth server setting session cookie: secure=...`
+
+2. **Missing environment variables**: Check that all required variables are set in the appropriate `.env` files
+
+3. **Invalid credentials**: Verify OAuth client IDs and secrets with providers
+
+4. **Network connectivity**: Ensure firewall rules allow OAuth callback URLs
+
+5. **Token expiration**: Use the credential refresh scripts to update expired tokens
+
+6. **Scope mismatches**: Verify requested OAuth scopes match provider configurations
+
+7. **Session cookie not being sent by browser**
+   - Check cookie domain matches your hostname
+   - Verify `SESSION_COOKIE_DOMAIN` is empty for single-domain deployments
+   - Check browser third-party cookie settings
+   - Inspect cookie attributes in browser dev tools
 
 ### Validation Commands
 

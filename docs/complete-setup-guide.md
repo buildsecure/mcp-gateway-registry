@@ -9,10 +9,12 @@ This guide provides a comprehensive, step-by-step walkthrough for setting up the
 4. [Cloning and Configuring the Project](#4-cloning-and-configuring-the-project)
 5. [Setting Up Keycloak Identity Provider](#5-setting-up-keycloak-identity-provider)
 6. [Starting the MCP Gateway Services](#6-starting-the-mcp-gateway-services)
-7. [Verification and Testing](#7-verification-and-testing)
-8. [Configuring AI Agents and Coding Assistants](#8-configuring-ai-agents-and-coding-assistants)
-9. [Troubleshooting](#9-troubleshooting)
-10. [Next Steps](#10-next-steps)
+7. [Storage Backend Setup](#7-storage-backend-setup-optional)
+   - [MongoDB CE Setup (Recommended)](#mongodb-ce-setup-recommended-for-local-development)
+8. [Verification and Testing](#8-verification-and-testing)
+9. [Configuring AI Agents and Coding Assistants](#9-configuring-ai-agents-and-coding-assistants)
+10. [Troubleshooting](#10-troubleshooting)
+11. [Next Steps](#11-next-steps)
 
 ---
 
@@ -217,24 +219,36 @@ For now, make these additional essential changes in the `.env` file:
 
 ```bash
 # Set authentication provider to Keycloak
-AUTH_PROVIDER=keycloak
+AUTH_PROVIDER=keycloak #Do not change
 
 # Set a secure admin password (change this!)
 # This is used for Keycloak API authentication during setup
-KEYCLOAK_ADMIN_PASSWORD=YourSecureAdminPassword123!
+KEYCLOAK_ADMIN_PASSWORD=YourSecureAdminPassword123! # change me
 
 # CRITICAL: Set INITIAL_ADMIN_PASSWORD to the SAME VALUE as KEYCLOAK_ADMIN_PASSWORD
 # This is used to set the password for the initial admin user in the realm
 # THESE MUST MATCH - see Step 5 for details
-INITIAL_ADMIN_PASSWORD=YourSecureAdminPassword123!
+INITIAL_ADMIN_PASSWORD=YourSecureAdminPassword123! # change me
 
 # Set Keycloak database password (change this!)
-KEYCLOAK_DB_PASSWORD=SecureKeycloakDB123!
+KEYCLOAK_DB_PASSWORD=SecureKeycloakDB123! # change me
 
 # Leave other Keycloak settings as default for now
 KEYCLOAK_URL=http://localhost:8080
 KEYCLOAK_REALM=mcp-gateway
 KEYCLOAK_CLIENT_ID=mcp-gateway-client
+
+# Session Cookie Security Configuration
+# CRITICAL: These settings must match your deployment environment
+
+# For LOCAL DEVELOPMENT (accessing via http://localhost):
+SESSION_COOKIE_SECURE=false  # MUST be false for HTTP access
+
+# For PRODUCTION with HTTPS (accessing via https://your-domain.com):
+# SESSION_COOKIE_SECURE=true  # Uncomment and set to true
+
+# Cookie domain (leave empty for most deployments)
+SESSION_COOKIE_DOMAIN=  # Empty = cookie scoped to exact host only
 
 # Save and exit (Ctrl+X, then Y, then Enter)
 ```
@@ -242,6 +256,8 @@ KEYCLOAK_CLIENT_ID=mcp-gateway-client
 **Important**:
 - Remember the passwords you set here - you'll need to use the same ones in Step 5!
 - **CRITICAL**: `KEYCLOAK_ADMIN_PASSWORD` and `INITIAL_ADMIN_PASSWORD` MUST be set to the same value. See Step 5 for details about why this is important.
+- **SESSION_COOKIE_SECURE**: For local development (HTTP), this MUST be `false`. Setting it to `true` will cause login to fail because cookies with `secure=true` are only sent over HTTPS connections.
+- For production deployments with HTTPS, change `SESSION_COOKIE_SECURE=true` before starting services.
 
 ### Download Required Embeddings Model
 
@@ -262,7 +278,7 @@ ls -la ${HOME}/mcp-gateway/models/all-MiniLM-L6-v2/
 
 ## 5. Setting Up Keycloak Identity Provider
 
-Keycloak provides enterprise-grade authentication with support for both human users and AI agents.
+Keycloak provides authentication with support for both human users and AI agents.
 
 ### Set Keycloak Passwords
 
@@ -305,15 +321,24 @@ If these passwords don't match:
 
 ### Start Keycloak and PostgreSQL
 
+First, ensure Docker is installed by following the [Installing Prerequisites](#3-installing-prerequisites) section.
+
+**Fresh Install Recommended**: If you've previously run the stack with different credentials, you should remove the old database volume to avoid password mismatch errors:
+```bash
+# Remove any existing keycloak database volume (skip if this is a fresh install)
+docker compose down keycloak keycloak-db
+docker volume rm mcp-gateway-registry_keycloak_db_data 2>/dev/null || true
+```
+
 ```bash
 # Start only the database and Keycloak services first
-docker-compose up -d keycloak-db keycloak
+docker compose up -d keycloak-db keycloak
 
 # Check if services are starting
-docker-compose ps
+docker compose ps
 
 # Monitor logs to see when Keycloak is ready
-docker-compose logs -f keycloak
+docker compose logs -f keycloak
 # Wait for message: "Keycloak 25.x.x started in xxxms"
 # Press Ctrl+C to exit logs when you see this message
 ```
@@ -328,6 +353,9 @@ curl http://localhost:8080/realms/master
 
 ### Disable SSL Requirement for Master Realm
 ```bash
+# Note: KEYCLOAK_ADMIN defaults to "admin" - ensure KEYCLOAK_ADMIN_PASSWORD is set
+export KEYCLOAK_ADMIN="${KEYCLOAK_ADMIN:-admin}"
+
 ADMIN_TOKEN=$(curl -s -X POST "http://localhost:8080/realms/master/protocol/openid-connect/token" \
     -H "Content-Type: application/x-www-form-urlencoded" \
     -d "username=${KEYCLOAK_ADMIN}" \
@@ -364,7 +392,9 @@ chmod +x keycloak/setup/init-keycloak.sh
 # IMPORTANT: The script will tell you to run get-all-client-credentials.sh
 # to retrieve and save the credentials. This is the next required step!
 
-#Step 2: Disable SSL for Application Realm
+# Step 2: Disable SSL for Application Realm
+# Note: KEYCLOAK_ADMIN defaults to "admin" - ensure KEYCLOAK_ADMIN_PASSWORD is set
+export KEYCLOAK_ADMIN="${KEYCLOAK_ADMIN:-admin}"
 
 ADMIN_TOKEN=$(curl -s -X POST "http://localhost:8080/realms/master/protocol/openid-connect/token" \
     -H "Content-Type: application/x-www-form-urlencoded" \
@@ -520,6 +550,8 @@ You should see the Keycloak login page. You can log in with:
 
 ### Build and Start All Services
 
+**Important**: After starting services, you MUST complete [Section 7: Storage Backend Setup](#7-storage-backend-setup-optional) before using JWT token generation from the UI. The MongoDB initialization loads required scopes that enable JWT token creation.
+
 ```bash
 # Return to project directory
 cd ~/workspace/mcp-gateway-registry
@@ -578,13 +610,92 @@ curl http://localhost:7860/health
 
 ---
 
-## 7. Verification and Testing
+## 7. Storage Backend Setup
+
+The MCP Gateway Registry supports multiple storage backends for production and development use.
+
+**DEPRECATION WARNING**: The file-based storage backend is deprecated and will be removed in a future release. MongoDB CE is now the recommended approach for local development.
+
+**Storage Backend Options:**
+- **MongoDB CE**: Recommended for local development (see below)
+- **DocumentDB**: Used automatically in production (AWS ECS/EKS deployments)
+- **File-based**: Deprecated - will be removed in future releases
+
+### MongoDB CE Setup (Recommended for Local Development)
+
+**Note**: This section is for local Docker Compose installations using MongoDB Community Edition 8.2. For AWS ECS deployments, DocumentDB is used and initialized automatically.
+
+MongoDB CE provides a production-like environment for local development with replica set support and application-level vector search capabilities.
+
+**Why use MongoDB CE (Recommended):**
+- Production-like environment for local development
+- Testing production workflows locally
+- Multi-instance development environments
+- Feature development requiring database operations
+- Compatibility with DocumentDB for seamless cloud migration
+
+**Setup MongoDB CE:**
+
+```bash
+# 1. Set storage backend in .env
+echo "STORAGE_BACKEND=mongodb-ce" >> .env
+echo "DOCUMENTDB_HOST=mongodb" >> .env
+echo "DOCUMENTDB_PORT=27017" >> .env
+echo "DOCUMENTDB_DATABASE=mcp_registry" >> .env
+echo "DOCUMENTDB_NAMESPACE=default" >> .env
+echo "DOCUMENTDB_USE_TLS=false" >> .env
+
+# 2. Start MongoDB container
+docker compose up -d mongodb
+
+# 3. Wait for MongoDB to be ready (about 30 seconds for replica set initialization)
+sleep 30
+
+# 4. Initialize collections and indexes
+docker compose up mongodb-init
+
+# 5. Verify MongoDB setup
+docker exec mcp-mongodb mongosh --eval "use mcp_registry; show collections"
+
+# Expected output should show:
+# - mcp_servers_default
+# - mcp_agents_default
+# - mcp_scopes_default
+# - mcp_embeddings_1536_default
+# - mcp_security_scans_default
+# - mcp_federation_config_default
+
+# 6. Restart auth-server and registry to load scopes and use MongoDB backend
+docker compose restart auth-server registry
+```
+
+**Important**: The auth-server must be restarted after mongodb-init to load the JWT token scopes from MongoDB. Without this step, JWT token generation from the UI will fail with "no scopes configured" error.
+
+**MongoDB CE Features:**
+- Replica set configuration for production-like testing
+- Automatic collection and index management
+- Application-level vector search for semantic queries
+- Multi-namespace support for tenant isolation
+- Compatible with DocumentDB API for seamless cloud migration
+
+For detailed MongoDB CE architecture and configuration options, see [Storage Architecture Documentation](design/storage-architecture-mongodb-documentdb.md).
+
+---
+
+## 8. Verification and Testing
 
 ### Test the Registry Web Interface
 
 1. Open your web browser and navigate to:
-   ```
-   http://localhost:7860
+   ```bash
+   # On macOS:
+   open http://localhost:7860
+
+   # On Linux (install xdg-utils if the xdg-open command is not available):
+   # sudo apt install xdg-utils
+   xdg-open http://localhost:7860
+
+   # Or simply open http://localhost:7860 in your browser
    ```
 
 2. You should see the MCP Gateway Registry login page
@@ -666,7 +777,80 @@ uv run python agents/agent.py --agent-name agent-test-agent-m2m --mcp-registry-u
 
 ---
 
-## 8. Configuring AI Agents and Coding Assistants
+### Accessing the Web UI
+
+Before configuring AI agents, you'll want to access the MCP Gateway web interface to verify everything is working and test the Keycloak login flow.
+
+<details>
+<summary><strong>Remote Access Options (click to expand)</strong></summary>
+
+The method to access the web UI depends on where you're running the MCP Gateway:
+
+#### Option A: Local Machine (Linux/macOS)
+
+If you're running on your local machine, simply open a browser and navigate to:
+- **Registry UI**: http://localhost:7860
+- **Keycloak Admin**: http://localhost:8080
+
+No additional setup required - you're already on localhost.
+
+#### Option B: AWS EC2 with Port Forwarding
+
+If you're running on EC2 and want to access from your local machine via SSH port forwarding:
+
+```bash
+# From your local machine, create SSH tunnels
+ssh -i your-key.pem -L 7860:localhost:7860 -L 8080:localhost:8080 -L 8888:localhost:8888 -L 80:localhost:80 ubuntu@your-ec2-ip
+
+# Then access in your local browser:
+# - Registry UI: http://localhost:7860
+# - Keycloak Admin: http://localhost:8080
+```
+
+#### Option C: AWS EC2 with Remote Desktop (GUI Access)
+
+If you prefer a full desktop environment on your EC2 instance:
+
+```bash
+# Update system
+sudo apt update && sudo apt upgrade -y
+
+# Install XFCE desktop environment (lightweight)
+sudo apt install -y xfce4 xfce4-goodies
+
+# Install XRDP server
+sudo apt install -y xrdp
+
+# Configure XRDP to use XFCE
+echo "xfce4-session" > ~/.xsession
+
+# Start and enable XRDP service
+sudo systemctl enable xrdp
+sudo systemctl start xrdp
+
+# Set password for ubuntu user
+sudo passwd ubuntu
+
+# Install Firefox browser for testing
+sudo apt install -y firefox
+```
+
+**AWS Security Group**: Add inbound rule for port 3389 (RDP) from your IP.
+
+**Connect from Windows**: Use Remote Desktop Connection (mstsc.exe) with:
+- Computer: `your-ec2-public-ip:3389`
+- Username: `ubuntu`
+- Password: The password you set above
+
+**Connect from macOS**: Use Microsoft Remote Desktop app from the App Store.
+
+Once connected via remote desktop, open Firefox and navigate to http://localhost:7860 to access the Registry UI.
+
+</details>
+
+---
+
+## 9. Configuring AI Agents and Coding Assistants
 
 ### Configure OAuth Credentials
 
@@ -715,7 +899,6 @@ tail -f token_refresher.log
 2025-09-17 03:09:43,391,p455210,{token_refresher.py:370},INFO,Successfully refreshed OAuth token: agent-test-agent-m2m-token.json
 2025-09-17 03:09:43,391,p455210,{token_refresher.py:898},INFO,Token successfully updated at: /home/ubuntu/repos/mcp-gateway-registry/.oauth-tokens/agent-test-agent-m2m-token.json
 2025-09-17 03:09:43,631,p455210,{token_refresher.py:341},INFO,Refreshing OAuth token for provider: keycloak
-2025-09-17 03:09:43,778,p455210,{token_refresher.py:341},INFO,Refreshing OAuth token for provider: atlassian
 2025-09-17 03:09:43,778,p455210,{token_refresher.py:903},INFO,Refresh cycle complete: 8/8 tokens refreshed successfully
 2025-09-17 03:09:43,778,p455210,{token_refresher.py:907},INFO,Regenerating MCP configuration files after token refresh...
 2025-09-17 03:09:43,781,p455210,{token_refresher.py:490},INFO,MCP configuration files regenerated successfully
@@ -732,7 +915,7 @@ ls -la .oauth-tokens/
 
 **Key Files Generated:**
 - **Agent Tokens**: `agent-*-m2m-token.json` and `agent-*-m2m.env` files for each Keycloak agent
-- **External Service Tokens**: `*-egress.json` files for external providers (Atlassian, etc.)
+- **External Service Tokens**: `*-egress.json` files for external providers (GitHub, etc.)
 - **AI Coding Assistant Configurations**:
   - `mcp.json` - Configuration for Claude Code/Roocode format
   - `vscode_mcp.json` - Configuration for VS Code format
@@ -746,20 +929,6 @@ ls -la .oauth-tokens/
       "type": "streamable-http",
       "url": "https://mcpgateway.ddns.net/mcpgw/mcp",
       "headers": {
-        "X-Authorization": "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9...",
-        "X-Client-Id": "agent-ai-coding-assistant-m2m",
-        "X-Keycloak-Realm": "mcp-gateway",
-        "X-Keycloak-URL": "http://localhost:8080"
-      },
-      "disabled": false,
-      "alwaysAllow": []
-    },
-    "atlassian": {
-      "type": "streamable-http",
-      "url": "https://mcpgateway.ddns.net/atlassian/mcp",
-      "headers": {
-        "Authorization": "Bearer eyJraWQiOiJhdXRoLmF0bGFzc2lhbi5jb20tQUNDRVNTLTk0ZTczYTkw...",
-        "X-Atlassian-Cloud-Id": "923a213e-e930-4359-be44-f4b164d3f269",
         "X-Authorization": "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9...",
         "X-Client-Id": "agent-ai-coding-assistant-m2m",
         "X-Keycloak-Realm": "mcp-gateway",
@@ -812,7 +981,7 @@ uv run python agent.py --config agent_config.json
 
 ---
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 ### Common Issues and Solutions
 
@@ -858,6 +1027,49 @@ docker-compose restart keycloak
    # Wait 2-3 minutes, then:
    ./keycloak/setup/init-keycloak.sh
    ```
+
+#### Login Redirects Back to Login Page
+
+**Most Common Cause**: Incorrect `SESSION_COOKIE_SECURE` setting
+
+**Symptoms**:
+- You enter username/password
+- Page redirects back to login page without error message
+- No session cookie is stored in browser
+
+**Solution**:
+1. Check your `.env` file:
+   ```bash
+   grep SESSION_COOKIE_SECURE .env
+   ```
+
+2. **For localhost (HTTP) access**:
+   ```bash
+   # MUST be false
+   SESSION_COOKIE_SECURE=false
+   ```
+
+3. **For HTTPS access**:
+   ```bash
+   # MUST be true
+   SESSION_COOKIE_SECURE=true
+   ```
+
+4. **Verify in browser dev tools**:
+   - Open browser dev tools (F12)
+   - Go to Application → Cookies → Your domain
+   - Check if `mcp_gateway_session` cookie exists
+   - For HTTP: `Secure` flag should be UNCHECKED
+   - For HTTPS: `Secure` flag should be CHECKED
+
+5. **After fixing, rebuild and restart**:
+   ```bash
+   docker compose down
+   docker compose build --no-cache auth-server registry
+   docker compose up -d
+   ```
+
+**Why this happens**: Cookies with `secure=true` are ONLY sent over HTTPS connections. If you access via HTTP (like `http://localhost:7860`), the browser will reject the cookie and login will fail.
 
 #### Authentication Issues
 ```bash
@@ -997,7 +1209,7 @@ docker-compose up -d keycloak-db keycloak
 
 ---
 
-## 10. Custom HTTPS Domain Configuration
+## 11. Custom HTTPS Domain Configuration
 
 If you're running this setup with a custom HTTPS domain (e.g., `https://mcpgateway.mycorp.com`) instead of localhost, you'll need to update the following parameters in your `.env` file:
 
@@ -1052,7 +1264,7 @@ curl -f https://mcpgateway.mycorp.com/realms/mcp-gateway
 
 ---
 
-## 11. Next Steps
+## 12. Next Steps
 
 ### Secure Your Installation
 
@@ -1078,7 +1290,7 @@ curl -f https://mcpgateway.mycorp.com/realms/mcp-gateway
 ### Configure Production Settings
 
 1. **Domain Name**: Set up a domain name and update configurations
-2. **Load Balancer**: Add an Application Load Balancer for high availability
+2. **Load Balancer**: Add an Application Load Balancer for redundancy and load distribution
 3. **Backup Strategy**: Implement regular backups of PostgreSQL database
 4. **Scaling**: Consider EKS deployment for auto-scaling capabilities
 
@@ -1086,7 +1298,7 @@ curl -f https://mcpgateway.mycorp.com/realms/mcp-gateway
 
 - **Fine-grained Access Control**: Configure `scopes.yml` for detailed permissions
 - **Custom MCP Servers**: Add your own MCP server implementations
-- **OAuth Integration**: Connect with external services (GitHub, Atlassian, etc.)
+- **OAuth Integration**: Connect with external services (GitHub, Google, etc.)
 - **Monitoring Dashboard**: Set up Grafana for metrics visualization
 
 ### Documentation Resources
@@ -1095,7 +1307,7 @@ curl -f https://mcpgateway.mycorp.com/realms/mcp-gateway
 - [Keycloak Advanced Configuration](keycloak-integration.md) - Enterprise features
 - [API Reference](registry_api.md) - Programmatic registry management
 - [Dynamic Tool Discovery](dynamic-tool-discovery.md) - AI agent capabilities
-- [Production Deployment](production-deployment.md) - Best practices for production
+- [AWS ECS Deployment](../terraform/aws-ecs/README.md) - Deployment best practices
 
 ### Getting Help
 

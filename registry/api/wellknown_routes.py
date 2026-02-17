@@ -4,8 +4,10 @@ from typing import Optional
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import JSONResponse
 
-from ..core.config import settings
+from ..core.config import settings, RegistryMode
 from ..services.server_service import server_service
+from ..health.service import health_service
+from ..constants import HealthStatus
 
 logger = logging.getLogger(__name__)
 
@@ -25,15 +27,37 @@ async def get_wellknown_mcp_servers(
     if not settings.enable_wellknown_discovery:
         raise HTTPException(status_code=404, detail="Well-known discovery is disabled")
 
+    # Step 1.5: In skills-only mode, return empty server list
+    if settings.registry_mode == RegistryMode.SKILLS_ONLY:
+        response_data = {
+            "version": "1.0",
+            "servers": [],
+            "registry": {
+                "name": "Enterprise MCP Gateway (Skills Only)",
+                "description": "Skills-only registry mode - no MCP servers available",
+                "version": "1.0.0",
+                "contact": {
+                    "url": str(request.base_url).rstrip('/'),
+                    "support": "mcp-support@company.com"
+                }
+            }
+        }
+        headers = {
+            "Cache-Control": f"public, max-age={settings.wellknown_cache_ttl}",
+            "Content-Type": "application/json"
+        }
+        logger.info("Returning empty server list - skills-only mode")
+        return JSONResponse(content=response_data, headers=headers)
+
     # Step 2: Get all servers from server_service
-    all_servers = server_service.get_all_servers()
+    all_servers = await server_service.get_all_servers()
 
     # Step 3: Filter based on discoverability and permissions
     discoverable_servers = []
     for server_path, server_info in all_servers.items():
         # For now, include all enabled servers
         # TODO: Add discoverability flag to server configs if needed
-        if server_service.is_service_enabled(server_path):
+        if await server_service.is_service_enabled(server_path):
             formatted_server = _format_server_discovery(server_info, request)
             discoverable_servers.append(formatted_server)
 
@@ -68,8 +92,8 @@ def _format_server_discovery(server_info: dict, request: Request) -> dict:
     server_name = server_info.get("server_name", server_path)
     description = server_info.get("description", "MCP Server")
 
-    # Generate dynamic URL based on request host
-    server_url = _get_server_url(server_path, request)
+    # Generate dynamic URL based on request host and server config
+    server_url = _get_server_url(server_path, request, server_info)
 
     # Get transport type from config
     transport_type = _get_transport_type(server_info)
@@ -80,6 +104,9 @@ def _format_server_discovery(server_info: dict, request: Request) -> dict:
     # Get first 5 tools as preview
     tools_preview = _get_tools_preview(server_info, max_tools=5)
 
+    # Get actual health status from health service
+    health_status = _get_normalized_health_status(server_path)
+
     return {
         "name": server_name,
         "description": description,
@@ -87,13 +114,22 @@ def _format_server_discovery(server_info: dict, request: Request) -> dict:
         "transport": transport_type,
         "authentication": auth_info,
         "capabilities": ["tools", "resources"],
-        "health_status": "healthy",  # TODO: Get actual health status
+        "health_status": health_status,
         "tools_preview": tools_preview
     }
 
 
-def _get_server_url(server_path: str, request: Request) -> str:
-    """Generate full URL for MCP server based on request host"""
+def _get_server_url(server_path: str, request: Request, server_info: dict = None) -> str:
+    """Generate full URL for MCP server based on request host and server config.
+
+    Priority:
+    1. If server_info has mcp_endpoint, use it as the full URL
+    2. Otherwise, construct URL from request host + server_path + /mcp
+    """
+    # Check if server has explicit mcp_endpoint configured
+    if server_info and server_info.get("mcp_endpoint"):
+        return server_info.get("mcp_endpoint")
+
     # Get host from request headers
     host = request.headers.get("host", "localhost:7860")
 
@@ -103,7 +139,7 @@ def _get_server_url(server_path: str, request: Request) -> str:
     # Clean up server path (remove leading and trailing slashes)
     clean_path = server_path.strip('/')
 
-    # Return formatted URL
+    # Return formatted URL with default /mcp suffix
     return f"{proto}://{host}/{clean_path}/mcp"
 
 
@@ -168,3 +204,39 @@ def _get_tools_preview(server_info: dict, max_tools: int = 5) -> list:
             })
 
     return preview_tools
+
+
+def _get_normalized_health_status(server_path: str) -> str:
+    """
+    Get normalized health status for a server from health service.
+
+    Normalizes detailed status strings (e.g., "unhealthy: timeout") to simple
+    values ("unhealthy") for cleaner client consumption in discovery responses.
+
+    Args:
+        server_path: The server path to get health status for
+
+    Returns:
+        Normalized health status string: "healthy", "unhealthy", "disabled", or "unknown"
+    """
+    # Get raw status from health service
+    raw_status = health_service.server_health_status.get(
+        server_path,
+        HealthStatus.UNKNOWN
+    )
+
+    # Normalize status to clean values for client consumption
+    if isinstance(raw_status, str):
+        status_lower = raw_status.lower()
+        if "unhealthy" in status_lower or "error" in status_lower:
+            return "unhealthy"
+        elif "healthy" in status_lower:
+            return "healthy"
+        elif "disabled" in status_lower:
+            return "disabled"
+        elif "checking" in status_lower:
+            return "unknown"
+        else:
+            return raw_status
+
+    return str(raw_status) if raw_status else "unknown"

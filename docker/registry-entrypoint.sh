@@ -3,8 +3,48 @@ set -e # Exit immediately if a command exits with a non-zero status.
 
 echo "Starting Registry Service Setup..."
 
+# --- DocumentDB CA Bundle Download (needed for both init mode and normal mode) ---
+if [[ "${DOCUMENTDB_HOST}" == *"docdb-elastic.amazonaws.com"* ]]; then
+    echo "Detected DocumentDB Elastic cluster"
+    echo "Downloading DocumentDB Elastic CA bundle..."
+    CA_BUNDLE_URL="https://www.amazontrust.com/repository/SFSRootCAG2.pem"
+    CA_BUNDLE_PATH="/app/global-bundle.pem"
+    if [ ! -f "$CA_BUNDLE_PATH" ]; then
+        curl -fsSL "$CA_BUNDLE_URL" -o "$CA_BUNDLE_PATH"
+        echo "DocumentDB Elastic CA bundle (SFSRootCAG2.pem) downloaded successfully to $CA_BUNDLE_PATH"
+    fi
+elif [[ "${DOCUMENTDB_HOST}" == *"docdb.amazonaws.com"* ]]; then
+    echo "Detected regular DocumentDB cluster"
+    echo "Downloading regular DocumentDB CA bundle..."
+    CA_BUNDLE_URL="https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem"
+    CA_BUNDLE_PATH="/app/global-bundle.pem"
+    if [ ! -f "$CA_BUNDLE_PATH" ]; then
+        curl -fsSL "$CA_BUNDLE_URL" -o "$CA_BUNDLE_PATH"
+        echo "DocumentDB CA bundle (global-bundle.pem) downloaded successfully to $CA_BUNDLE_PATH"
+    fi
+fi
+
+# Check if we're in init mode (for running DocumentDB initialization scripts)
+if [ "$RUN_INIT_SCRIPTS" = "true" ]; then
+    echo "Running in init mode - executing initialization scripts..."
+    exec "$@"
+fi
+
 # --- Environment Variable Setup ---
 echo "Setting up environment variables..."
+
+# Get deployment mode (default: with-gateway)
+DEPLOYMENT_MODE="${DEPLOYMENT_MODE:-with-gateway}"
+REGISTRY_MODE="${REGISTRY_MODE:-full}"
+
+echo "============================================================"
+echo "Starting MCP Gateway Registry"
+echo "  DEPLOYMENT_MODE: ${DEPLOYMENT_MODE}"
+echo "  REGISTRY_MODE: ${REGISTRY_MODE}"
+if [ "$DEPLOYMENT_MODE" = "registry-only" ]; then
+    echo "  Note: Dynamic MCP server location blocks will NOT be generated"
+fi
+echo "============================================================"
 
 # Generate secret key if not provided
 if [ -z "$SECRET_KEY" ]; then
@@ -27,6 +67,8 @@ echo "SECRET_KEY=${SECRET_KEY}" > "$REGISTRY_ENV_FILE"
 echo "ADMIN_USER=${ADMIN_USER_VALUE}" >> "$REGISTRY_ENV_FILE"
 echo "ADMIN_PASSWORD=${ADMIN_PASSWORD}" >> "$REGISTRY_ENV_FILE"
 echo "Registry .env created."
+
+# DocumentDB CA Bundle already downloaded at the beginning of this script
 
 # --- SSL Certificate Check ---
 # These paths match REGISTRY_CONSTANTS.SSL_CERT_PATH and SSL_KEY_PATH in registry/constants.py
@@ -64,28 +106,22 @@ fi
 echo "Setting up Lua support for nginx..."
 LUA_SCRIPTS_DIR="/etc/nginx/lua"
 mkdir -p "$LUA_SCRIPTS_DIR"
+mkdir -p "$LUA_SCRIPTS_DIR/virtual_mappings"
 
-cat > "$LUA_SCRIPTS_DIR/capture_body.lua" << 'EOF'
--- capture_body.lua: Read request body and encode it in X-Body header for auth_request
-local cjson = require "cjson"
+# Copy Lua scripts from the docker/lua directory (standalone files, not heredocs)
+LUA_SOURCE_DIR="/app/docker/lua"
+cp "$LUA_SOURCE_DIR/capture_body.lua" "$LUA_SCRIPTS_DIR/capture_body.lua"
+cp "$LUA_SOURCE_DIR/virtual_router.lua" "$LUA_SCRIPTS_DIR/virtual_router.lua"
 
--- Read the request body
-ngx.req.read_body()
-local body_data = ngx.req.get_body_data()
-
-if body_data then
-    -- Set the X-Body header with the raw body data
-    ngx.req.set_header("X-Body", body_data)
-    ngx.log(ngx.INFO, "Captured request body (" .. string.len(body_data) .. " bytes) for auth validation")
-else
-    ngx.log(ngx.INFO, "No request body found")
-end
-EOF
-
-echo "Lua script created."
+echo "Lua scripts copied from $LUA_SOURCE_DIR to $LUA_SCRIPTS_DIR."
 
 # --- Nginx Configuration ---
 echo "Preparing Nginx configuration..."
+
+# Remove default nginx site to prevent conflicts with our config
+echo "Removing default nginx site configuration..."
+rm -f /etc/nginx/sites-enabled/default
+rm -f /etc/nginx/sites-available/default
 
 # Template paths matching REGISTRY_CONSTANTS in registry/constants.py
 NGINX_TEMPLATE_HTTP_ONLY="/app/docker/nginx_rev_proxy_http_only.conf"
@@ -103,26 +139,48 @@ else
     echo "HTTP + HTTPS Nginx configuration installed."
 fi
 
-# --- Model Check ---
-EMBEDDINGS_MODEL_NAME="all-MiniLM-L6-v2"
-EMBEDDINGS_MODEL_DIR="/app/registry/models/$EMBEDDINGS_MODEL_NAME"
+# --- Embeddings Configuration ---
+# Get embeddings configuration from environment or use defaults
+EMBEDDINGS_PROVIDER="${EMBEDDINGS_PROVIDER:-sentence-transformers}"
+EMBEDDINGS_MODEL_NAME="${EMBEDDINGS_MODEL_NAME:-all-MiniLM-L6-v2}"
+EMBEDDINGS_MODEL_DIMENSIONS="${EMBEDDINGS_MODEL_DIMENSIONS:-384}"
 
-echo "Checking for sentence-transformers model..."
-if [ ! -d "$EMBEDDINGS_MODEL_DIR" ] || [ -z "$(ls -A "$EMBEDDINGS_MODEL_DIR")" ]; then
-    echo "=========================================="
-    echo "WARNING: Embeddings model not found!"
-    echo "=========================================="
-    echo ""
-    echo "The registry requires the sentence-transformers model to function properly."
-    echo "Please download the model to: $EMBEDDINGS_MODEL_DIR"
-    echo ""
-    echo "Run this command to download the model:"
-    echo "  docker run --rm -v \$(pwd)/models:/models huggingface/transformers-pytorch-cpu python -c \"from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/$EMBEDDINGS_MODEL_NAME').save('/models/$EMBEDDINGS_MODEL_NAME')\""
-    echo ""
-    echo "Or see the README for alternative download methods."
-    echo "=========================================="
-else
-    echo "Embeddings model found at $EMBEDDINGS_MODEL_DIR"
+echo "Embeddings Configuration:"
+echo "  Provider: $EMBEDDINGS_PROVIDER"
+echo "  Model: $EMBEDDINGS_MODEL_NAME"
+echo "  Dimensions: $EMBEDDINGS_MODEL_DIMENSIONS"
+
+# Only check for local model if using sentence-transformers
+if [ "$EMBEDDINGS_PROVIDER" = "sentence-transformers" ]; then
+    EMBEDDINGS_MODEL_DIR="/app/registry/models/$EMBEDDINGS_MODEL_NAME"
+
+    echo "Checking for sentence-transformers model..."
+    if [ ! -d "$EMBEDDINGS_MODEL_DIR" ] || [ -z "$(ls -A "$EMBEDDINGS_MODEL_DIR")" ]; then
+        echo "=========================================="
+        echo "WARNING: Embeddings model not found!"
+        echo "=========================================="
+        echo ""
+        echo "The registry requires the sentence-transformers model to function properly."
+        echo "Please download the model to: $EMBEDDINGS_MODEL_DIR"
+        echo ""
+        echo "Run this command to download the model:"
+        echo "  docker run --rm -v \$(pwd)/models:/models huggingface/transformers-pytorch-cpu python -c \"from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/$EMBEDDINGS_MODEL_NAME').save('/models/$EMBEDDINGS_MODEL_NAME')\""
+        echo ""
+        echo "Or see the README for alternative download methods."
+        echo "=========================================="
+    else
+        echo "Embeddings model found at $EMBEDDINGS_MODEL_DIR"
+    fi
+elif [ "$EMBEDDINGS_PROVIDER" = "litellm" ]; then
+    echo "Using LiteLLM provider - no local model download required"
+    echo "Model: $EMBEDDINGS_MODEL_NAME"
+    if [[ "$EMBEDDINGS_MODEL_NAME" == bedrock/* ]]; then
+        echo "Bedrock model will use AWS credential chain for authentication"
+    elif [ ! -z "$EMBEDDINGS_API_KEY" ]; then
+        echo "API key configured for cloud embeddings"
+    else
+        echo "WARNING: No EMBEDDINGS_API_KEY set for cloud provider"
+    fi
 fi
 
 # --- Environment Variable Substitution for MCP Server Auth Tokens ---
@@ -140,13 +198,15 @@ done
 echo "MCP Server configuration processing completed."
 
 # --- Start Background Services ---
+# Export embeddings configuration for the registry service
+export EMBEDDINGS_PROVIDER=$EMBEDDINGS_PROVIDER
 export EMBEDDINGS_MODEL_NAME=$EMBEDDINGS_MODEL_NAME
-export EMBEDDINGS_MODEL_DIMENSIONS=384
+export EMBEDDINGS_MODEL_DIMENSIONS=$EMBEDDINGS_MODEL_DIMENSIONS
 
 echo "Starting MCP Registry in the background..."
 cd /app
 source /app/.venv/bin/activate
-uvicorn registry.main:app --host 0.0.0.0 --port 7860 &
+uvicorn registry.main:app --host 0.0.0.0 --port 7860 --proxy-headers --forwarded-allow-ips='*' &
 echo "MCP Registry started."
 
 # Wait for nginx config to be generated (check that placeholders are replaced)
@@ -156,8 +216,10 @@ MAX_WAIT=120
 while [ $WAIT_TIME -lt $MAX_WAIT ]; do
     if [ -f "/etc/nginx/conf.d/nginx_rev_proxy.conf" ]; then
         # Check if placeholders have been replaced
-        if ! grep -q "{{EC2_PUBLIC_DNS}}" "/etc/nginx/conf.d/nginx_rev_proxy.conf" && \
-           ! grep -q "{{LOCATION_BLOCKS}}" "/etc/nginx/conf.d/nginx_rev_proxy.conf"; then
+        if ! grep -q "{{ADDITIONAL_SERVER_NAMES}}" "/etc/nginx/conf.d/nginx_rev_proxy.conf" && \
+           ! grep -q "{{ANTHROPIC_API_VERSION}}" "/etc/nginx/conf.d/nginx_rev_proxy.conf" && \
+           ! grep -q "{{LOCATION_BLOCKS}}" "/etc/nginx/conf.d/nginx_rev_proxy.conf" && \
+           ! grep -q "{{VIRTUAL_SERVER_BLOCKS}}" "/etc/nginx/conf.d/nginx_rev_proxy.conf"; then
             echo "Nginx configuration generated successfully"
             break
         fi

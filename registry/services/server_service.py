@@ -1,304 +1,206 @@
-import json
+import asyncio
 import logging
-from pathlib import Path
-from typing import Dict, List, Any, Optional
-from datetime import datetime, timezone
+from typing import Any
 
-from ..core.config import settings
+from ..repositories.factory import get_server_repository
+from ..repositories.interfaces import ServerRepositoryBase
 
 logger = logging.getLogger(__name__)
 
 
 class ServerService:
     """Service for managing server registration and state."""
-    
+
     def __init__(self):
-        self.registered_servers: Dict[str, Dict[str, Any]] = {}
-        self.service_state: Dict[str, bool] = {}  # enabled/disabled state
-        
-    def load_servers_and_state(self):
-        """Load server definitions and persisted state from disk."""
-        logger.info(f"Loading server definitions from {settings.servers_dir}...")
-        
-        # Create servers directory if it doesn't exist
-        settings.servers_dir.mkdir(parents=True, exist_ok=True)
-        
-        temp_servers = {}
-        server_files = list(settings.servers_dir.glob("**/*.json"))
-        logger.info(f"Found {len(server_files)} JSON files in {settings.servers_dir} and its subdirectories")
-        
-        for file in server_files:
-            logger.info(f"[DEBUG] - {file.relative_to(settings.servers_dir)}")
-        
-        if not server_files:
-            logger.warning(f"No server definition files found in {settings.servers_dir}. Initializing empty registry.")
-            self.registered_servers = {}
-        
-        for server_file in server_files:
-            if server_file.name == settings.state_file_path.name:  # Skip the state file itself
-                continue
-                
-            try:
-                with open(server_file, "r") as f:
-                    server_info = json.load(f)
-                    
-                    if (
-                        isinstance(server_info, dict)
-                        and "path" in server_info
-                        and "server_name" in server_info
-                    ):
-                        server_path = server_info["path"]
-                        if server_path in temp_servers:
-                            logger.warning(f"Duplicate server path found in {server_file}: {server_path}. Overwriting previous definition.")
-                        
-                        # Add default fields
-                        server_info["description"] = server_info.get("description", "")
-                        server_info["tags"] = server_info.get("tags", [])
-                        server_info["num_tools"] = server_info.get("num_tools", 0)
-                        server_info["num_stars"] = server_info.get("num_stars", 0)
-                        server_info["is_python"] = server_info.get("is_python", False)
-                        server_info["license"] = server_info.get("license", "N/A")
-                        server_info["proxy_pass_url"] = server_info.get("proxy_pass_url", None)
-                        server_info["tool_list"] = server_info.get("tool_list", [])
-                        
-                        temp_servers[server_path] = server_info
-                    else:
-                        logger.warning(f"Invalid server entry format found in {server_file}. Skipping.")
-            except FileNotFoundError:
-                logger.error(f"Server definition file {server_file} reported by glob not found.")
-            except json.JSONDecodeError as e:
-                logger.error(f"Could not parse JSON from {server_file}: {e}.")
-            except Exception as e:
-                logger.error(f"An unexpected error occurred loading {server_file}: {e}", exc_info=True)
-        
-        self.registered_servers = temp_servers
-        logger.info(f"Successfully loaded {len(self.registered_servers)} server definitions.")
-        
-        # Load persisted service state
-        self._load_service_state()
-        
-    def _load_service_state(self):
-        """Load persisted service state from disk."""
-        logger.info(f"Attempting to load persisted state from {settings.state_file_path}...")
-        loaded_state = {}
-        
-        try:
-            if settings.state_file_path.exists():
-                with open(settings.state_file_path, "r") as f:
-                    loaded_state = json.load(f)
-                if not isinstance(loaded_state, dict):
-                    logger.warning(f"Invalid state format in {settings.state_file_path}. Expected a dictionary. Resetting state.")
-                    loaded_state = {}
-                else:
-                    logger.info("Successfully loaded persisted state.")
-            else:
-                logger.info(f"No persisted state file found at {settings.state_file_path}. Initializing state.")
-        except json.JSONDecodeError as e:
-            logger.error(f"Could not parse JSON from {settings.state_file_path}: {e}. Initializing empty state.")
-            loaded_state = {}
-        except Exception as e:
-            logger.error(f"Failed to read state file {settings.state_file_path}: {e}. Initializing empty state.", exc_info=True)
-            loaded_state = {}
-        
-        # Initialize service state
-        self.service_state = {}
-        for path in self.registered_servers.keys():
-            # Try exact match first, then try with/without trailing slash
-            value = loaded_state.get(path, None)
-            if value is None:
-                if path.endswith('/'):
-                    # Try without trailing slash
-                    value = loaded_state.get(path.rstrip('/'), False)
-                else:
-                    # Try with trailing slash
-                    value = loaded_state.get(path + '/', False)
-            self.service_state[path] = value
-        
-        logger.info(f"Initial service state loaded: {self.service_state}")
-        
-    def save_service_state(self):
-        """Persist service state to disk."""
-        try:
-            with open(settings.state_file_path, "w") as f:
-                json.dump(self.service_state, f, indent=2)
-            logger.info(f"Persisted state to {settings.state_file_path}")
-        except Exception as e:
-            logger.error(f"ERROR: Failed to persist state to {settings.state_file_path}: {e}")
-            
-    def save_server_to_file(self, server_info: Dict[str, Any]) -> bool:
-        """Save server data to individual file."""
-        try:
-            # Create servers directory if it doesn't exist
-            settings.servers_dir.mkdir(parents=True, exist_ok=True)
-            
-            # Generate filename based on path
-            path = server_info["path"]
-            filename = self._path_to_filename(path)
-            file_path = settings.servers_dir / filename
-            
-            with open(file_path, "w") as f:
-                json.dump(server_info, f, indent=2)
-            
-            logger.info(f"Successfully saved server '{server_info['server_name']}' to {file_path}")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to save server '{server_info.get('server_name', 'UNKNOWN')}' data to {filename}: {e}", exc_info=True)
-            return False
-            
-    def _path_to_filename(self, path: str) -> str:
-        """Convert a path to a safe filename."""
-        # Remove leading slash and replace remaining slashes with underscores
-        normalized = path.lstrip("/").replace("/", "_")
-        # Append .json extension if not present
-        if not normalized.endswith(".json"):
-            normalized += ".json"
-        return normalized
-        
-    def register_server(self, server_info: Dict[str, Any]) -> bool:
-        """Register a new server."""
-        path = server_info["path"]
-        
-        # Check if path already exists
-        if path in self.registered_servers:
-            logger.error(f"Service registration failed: path '{path}' already exists")
-            return False
-            
-        # Save to file
-        if not self.save_server_to_file(server_info):
-            return False
-            
-        # Add to in-memory registry and default to disabled
-        self.registered_servers[path] = server_info
-        self.service_state[path] = False
-        
-        # Persist state
-        self.save_service_state()
-        
-        logger.info(f"New service registered: '{server_info['server_name']}' at path '{path}'")
-        return True
-        
-    def update_server(self, path: str, server_info: Dict[str, Any]) -> bool:
-        """Update an existing server."""
-        if path not in self.registered_servers:
-            logger.error(f"Cannot update server at path '{path}': not found")
-            return False
-            
-        # Ensure path is consistent
-        server_info["path"] = path
-        
-        # Save to file
-        if not self.save_server_to_file(server_info):
-            return False
-            
-                # Update in-memory registry
-        self.registered_servers[path] = server_info
-        
-        logger.info(f"Server '{server_info['server_name']}' ({path}) updated")
+        self._repo: ServerRepositoryBase = get_server_repository()
+        from ..repositories.factory import get_search_repository
 
-        # Update FAISS index with new server information
-        try:
-            from ..search.service import faiss_service
-            import asyncio
+        self._search_repo = get_search_repository()
 
-            # Check if we're in an async context
-            try:
-                asyncio.get_running_loop()
-                # We're in an async context, schedule the update
-                asyncio.create_task(faiss_service.add_or_update_service(path, server_info, self.is_service_enabled(path)))
-            except RuntimeError:
-                # No event loop running, we're in sync context - skip FAISS update
-                # This will be handled by the caller in async context
-                logger.debug(f"Skipping FAISS update for {path} - no async context available")
+    async def load_servers_and_state(self):
+        """Load server definitions and persisted state from repository."""
+        # Delegate to repository - no longer maintains service-level cache
+        await self._repo.load_all()
 
-        except Exception as e:
-            logger.error(f"Failed to update FAISS index after server update: {e}")
-
-        # Regenerate nginx config if this is an enabled service (proxy_pass_url might have changed)
-        if self.is_service_enabled(path):
-            try:
-                from ..core.nginx_service import nginx_service
-                enabled_servers = {
-                    service_path: self.get_server_info(service_path)
-                    for service_path in self.get_enabled_services()
-                }
-                nginx_service.generate_config(enabled_servers)
-                nginx_service.reload_nginx()
-                logger.info(f"Regenerated nginx config due to server update: {path}")
-            except Exception as e:
-                logger.error(f"Failed to regenerate nginx configuration after server update: {e}")
-
-        return True
-        
-    def toggle_service(self, path: str, enabled: bool) -> bool:
-        """Toggle service enabled/disabled state."""
-        if path not in self.registered_servers:
-            logger.error(f"Cannot toggle service at path '{path}': not found")
-            return False
-            
-        self.service_state[path] = enabled
-        self.save_service_state()
-        
-        server_name = self.registered_servers[path]["server_name"]
-        logger.info(f"Toggled '{server_name}' ({path}) to {enabled}")
-        
-        # Trigger nginx config regeneration and reload
-        try:
-            from ..core.nginx_service import nginx_service
-            enabled_servers = {
-                service_path: self.get_server_info(service_path) 
-                for service_path in self.get_enabled_services()
-            }
-            nginx_service.generate_config(enabled_servers)
-            nginx_service.reload_nginx()
-        except Exception as e:
-            logger.error(f"Failed to update nginx configuration after toggle: {e}")
-        
-        return True
-        
-    def get_server_info(self, path: str) -> Optional[Dict[str, Any]]:
+    async def register_server(
+        self,
+        server_info: dict[str, Any],
+        is_version_registration: bool = False,
+    ) -> dict[str, Any]:
         """
-        Get server information by path.
+        Register a new server or a new version of an existing server.
 
-        Handles path normalization to support lookups with or without trailing slashes.
-        If the exact path is not found, tries the alternate form (with/without trailing slash).
+        If a server with the same path exists:
+        - If new server has a different version, register as inactive version
+        - If same version or no version specified, return 409 conflict
 
         Args:
-            path: The server path to look up
+            server_info: Server configuration dict
+            is_version_registration: Internal flag, True when called recursively for version
 
         Returns:
-            Server info dict if found, None otherwise
+            Dict with 'success', 'message', and optionally 'is_new_version' keys
         """
-        # Try exact match first
-        server_info = self.registered_servers.get(path)
-        if server_info:
-            return server_info
+        path = server_info.get("path")
+        new_version = server_info.get("version")
 
-        # If not found, try alternate form (add or remove trailing slash)
-        if path.endswith('/'):
-            alternate_path = path.rstrip('/')
-        else:
-            alternate_path = path + '/'
+        # Check if server with this path already exists
+        existing_server = await self._repo.get(path)
 
-        return self.registered_servers.get(alternate_path)
-        
-    def get_all_servers(self, include_federated: bool = True) -> Dict[str, Dict[str, Any]]:
+        if existing_server:
+            existing_version = existing_server.get("version", "v1.0.0")
+
+            # If new version is specified and different, register as new version
+            if new_version and new_version != existing_version:
+                logger.info(
+                    f"Server {path} exists with version {existing_version}, "
+                    f"registering {new_version} as new version"
+                )
+
+                # Use add_server_version to create the inactive version document
+                try:
+                    await self.add_server_version(
+                        path=path,
+                        version=new_version,
+                        proxy_pass_url=server_info.get("proxy_pass_url"),
+                        status=server_info.get("status", "stable"),
+                        is_default=False,
+                    )
+                    return {
+                        "success": True,
+                        "message": f"Registered version {new_version} for existing server {path}",
+                        "is_new_version": True,
+                        "existing_version": existing_version,
+                    }
+                except ValueError as e:
+                    return {
+                        "success": False,
+                        "message": str(e),
+                        "is_new_version": False,
+                    }
+
+            # Same version or no version - conflict
+            return {
+                "success": False,
+                "message": f"Server already exists at path {path} with version {existing_version}",
+                "is_new_version": False,
+            }
+
+        # New server - create it
+        # Initialize version metadata for new servers
+        if not server_info.get("version"):
+            server_info["version"] = "v1.0.0"
+        server_info["is_active"] = True
+
+        result = await self._repo.create(server_info)
+
+        if result:
+            # Index in search backend
+            try:
+                is_enabled = await self._repo.get_state(path)
+                await self._search_repo.index_server(path, server_info, is_enabled)
+            except Exception as e:
+                logger.error(f"Failed to index server {path}: {e}")
+                # Don't fail the primary operation
+
+            return {
+                "success": True,
+                "message": f"Server registered at {path}",
+                "is_new_version": False,
+            }
+
+        return {
+            "success": False,
+            "message": f"Failed to register server at {path}",
+            "is_new_version": False,
+        }
+
+    async def update_server(self, path: str, server_info: dict[str, Any]) -> bool:
+        """Update an existing server."""
+        result = await self._repo.update(path, server_info)
+
+        if result:
+            # Update search index
+            try:
+                is_enabled = await self._repo.get_state(path)
+                await self._search_repo.index_server(path, server_info, is_enabled)
+            except Exception as e:
+                logger.error(f"Failed to update search index after server update: {e}")
+
+            # Regenerate nginx config if enabled
+            if await self._repo.get_state(path):
+                try:
+                    from ..core.nginx_service import nginx_service
+
+                    enabled_servers = {
+                        service_path: await self.get_server_info(service_path)
+                        for service_path in await self.get_enabled_services()
+                    }
+                    await nginx_service.generate_config_async(enabled_servers)
+                    nginx_service.reload_nginx()
+                    logger.info(f"Regenerated nginx config due to server update: {path}")
+                except Exception as e:
+                    logger.error(
+                        f"Failed to regenerate nginx configuration after server update: {e}"
+                    )
+
+        return result
+
+    async def toggle_service(self, path: str, enabled: bool) -> bool:
+        """Toggle service enabled/disabled state."""
+        result = await self._repo.set_state(path, enabled)
+
+        if result:
+            # Trigger nginx config regeneration
+            try:
+                from ..core.nginx_service import nginx_service
+
+                enabled_servers = {
+                    service_path: await self.get_server_info(service_path)
+                    for service_path in await self.get_enabled_services()
+                }
+                await nginx_service.generate_config_async(enabled_servers)
+                nginx_service.reload_nginx()
+            except Exception as e:
+                logger.error(f"Failed to update nginx configuration after toggle: {e}")
+
+        return result
+
+    async def get_server_info(self, path: str) -> dict[str, Any] | None:
+        """Get server information by path - queries repository directly."""
+        return await self._repo.get(path)
+
+    async def get_all_servers(
+        self, include_federated: bool = True, include_inactive: bool = False
+    ) -> dict[str, dict[str, Any]]:
         """
         Get all registered servers.
 
         Args:
             include_federated: If True, include servers from federated registries
+            include_inactive: If True, include inactive server versions (default False)
 
         Returns:
             Dict of all servers (local and federated if requested)
         """
-        all_servers = self.registered_servers.copy()
+        # Query repository directly instead of using cache
+        all_servers = await self._repo.list_all()
+
+        # Filter out inactive servers (non-default versions) unless requested
+        if not include_inactive:
+            all_servers = {
+                path: server_info
+                for path, server_info in all_servers.items()
+                if server_info.get("is_active", True)  # Default to True for backward compatibility
+            }
 
         # Add federated servers if requested
         if include_federated:
             try:
                 from .federation_service import get_federation_service
+
                 federation_service = get_federation_service()
-                federated_servers = federation_service.get_federated_servers()
+                federated_servers = await federation_service.get_federated_servers()
 
                 # Add federated servers with their paths as keys
                 for fed_server in federated_servers:
@@ -311,46 +213,66 @@ class ServerService:
                 logger.error(f"Failed to get federated servers: {e}")
 
         return all_servers
-        
-    def get_filtered_servers(self, accessible_servers: List[str]) -> Dict[str, Dict[str, Any]]:
+
+    async def get_filtered_servers(
+        self, accessible_servers: list[str], include_inactive: bool = False
+    ) -> dict[str, dict[str, Any]]:
         """
         Get servers filtered by user's accessible servers list.
-        
+
         Args:
             accessible_servers: List of server names the user can access
-            
+            include_inactive: If True, include inactive server versions (default False)
+
         Returns:
             Dict of servers the user is authorized to see
         """
         if not accessible_servers:
             logger.debug("User has no accessible servers, returning empty dict")
             return {}
-        
-        logger.info(f"DEBUG: get_filtered_servers called with accessible_servers: {accessible_servers}")
-        logger.info(f"DEBUG: Available registered servers paths: {list(self.registered_servers.keys())}")
-        
+
+        # Query repository directly instead of using cache
+        all_servers = await self._repo.list_all()
+
+        # Filter out inactive servers (non-default versions) unless requested
+        if not include_inactive:
+            all_servers = {
+                path: server_info
+                for path, server_info in all_servers.items()
+                if server_info.get("is_active", True)  # Default to True for backward compatibility
+            }
+
+        logger.info(
+            f"DEBUG: get_filtered_servers called with accessible_servers: {accessible_servers}"
+        )
+        logger.info(f"DEBUG: Available registered servers paths: {list(all_servers.keys())}")
+
         filtered_servers = {}
-        for path, server_info in self.registered_servers.items():
+        for path, server_info in all_servers.items():
             server_name = server_info.get("server_name", "")
             # Extract technical name from path (remove leading and trailing slashes)
-            technical_name = path.strip('/')
-            logger.info(f"DEBUG: Checking server path='{path}', server_name='{server_name}', technical_name='{technical_name}' against accessible_servers")
-            
+            technical_name = path.strip("/")
+            logger.info(
+                f"DEBUG: Checking server path='{path}', server_name='{server_name}', technical_name='{technical_name}' against accessible_servers"
+            )
+
             # Check if user has access to this server using technical name
             if technical_name in accessible_servers:
                 filtered_servers[path] = server_info
                 logger.info(f"DEBUG: ✓ User has access to server: {technical_name} ({server_name})")
             else:
-                logger.info(f"DEBUG: ✗ User does not have access to server: {technical_name} ({server_name})")
-        
-        logger.info(f"Filtered {len(filtered_servers)} servers from {len(self.registered_servers)} total servers")
+                logger.info(
+                    f"DEBUG: ✗ User does not have access to server: {technical_name} ({server_name})"
+                )
+
+        logger.info(
+            f"Filtered {len(filtered_servers)} servers from {len(all_servers)} total servers"
+        )
         return filtered_servers
 
-    def get_all_servers_with_permissions(
-        self,
-        accessible_servers: Optional[List[str]] = None,
-        include_federated: bool = True
-    ) -> Dict[str, Dict[str, Any]]:
+    async def get_all_servers_with_permissions(
+        self, accessible_servers: list[str] | None = None, include_federated: bool = True
+    ) -> dict[str, dict[str, Any]]:
         """
         Get servers with optional filtering based on user permissions.
 
@@ -365,91 +287,128 @@ class ServerService:
         if accessible_servers is None:
             # Admin access - return all servers (including federated)
             logger.debug("Admin access - returning all servers")
-            return self.get_all_servers(include_federated=include_federated)
+            return await self.get_all_servers(include_federated=include_federated)
         else:
             # Filtered access - return only accessible servers
-            logger.debug(f"Filtered access - returning servers accessible to user: {accessible_servers}")
+            logger.debug(
+                f"Filtered access - returning servers accessible to user: {accessible_servers}"
+            )
             # Note: Federated servers are read-only, so we include them in filtered results too
-            all_servers = self.get_all_servers(include_federated=include_federated)
+            all_servers = await self.get_all_servers(include_federated=include_federated)
 
             # Filter based on accessible_servers
             filtered_servers = {}
+            logger.info(f"[FILTER DEBUG] Starting to filter {len(all_servers)} servers")
+            logger.info(f"[FILTER DEBUG] accessible_servers = {accessible_servers}")
+
             for path, server_info in all_servers.items():
                 server_name = server_info.get("server_name", "")
-                technical_name = path.strip('/')
+                technical_name = path.strip("/")
 
-                # Check if user has access to this server using technical name
-                if technical_name in accessible_servers:
+                logger.info(
+                    f"[FILTER DEBUG] Checking server: path='{path}', technical_name='{technical_name}', server_name='{server_name}'"
+                )
+
+                # Check if user has access to this server using multiple formats
+                # Support: "currenttime", "/currenttime", "/currenttime/"
+                has_access = False
+                for accessible_server in accessible_servers:
+                    # Normalize both sides by stripping slashes for comparison
+                    normalized_accessible = accessible_server.strip("/")
+                    logger.info(
+                        f"[FILTER DEBUG]   Comparing: '{technical_name}' == '{normalized_accessible}' ? {technical_name == normalized_accessible}"
+                    )
+                    if technical_name == normalized_accessible:
+                        has_access = True
+                        break
+
+                logger.info(f"[FILTER DEBUG]   has_access = {has_access}")
+                if has_access:
                     filtered_servers[path] = server_info
 
+            logger.info(f"[FILTER DEBUG] Final filtered_servers: {len(filtered_servers)} servers")
+            logger.info(f"[FILTER DEBUG] Filtered server paths: {list(filtered_servers.keys())}")
             return filtered_servers
 
-    def user_can_access_server_path(self, path: str, accessible_servers: List[str]) -> bool:
+    async def user_can_access_server_path(self, path: str, accessible_servers: list[str]) -> bool:
         """
         Check if user can access a specific server by path.
-        
+
         Args:
             path: Server path to check
             accessible_servers: List of server names the user can access
-            
+
         Returns:
             True if user can access the server, False otherwise
         """
-        server_info = self.get_server_info(path)
+        server_info = await self.get_server_info(path)
         if not server_info:
             return False
 
         # Extract technical name from path (remove leading and trailing slashes)
-        technical_name = path.strip('/')
-        return technical_name in accessible_servers
+        technical_name = path.strip("/")
 
-    def is_service_enabled(self, path: str) -> bool:
+        # Check with normalized paths - support "currenttime", "/currenttime", "/currenttime/"
+        for accessible_server in accessible_servers:
+            normalized_accessible = accessible_server.strip("/")
+            if technical_name == normalized_accessible:
+                return True
+
+        return False
+
+    async def is_service_enabled(self, path: str) -> bool:
         """Check if a service is enabled."""
-        # Try exact match first
-        result = self.service_state.get(path, None)
-        
-        # If no exact match, try with/without trailing slash
-        if result is None:
-            if path.endswith('/'):
-                # Try without trailing slash
-                result = self.service_state.get(path.rstrip('/'), False)
-            else:
-                # Try with trailing slash
-                result = self.service_state.get(path + '/', False)
-        
-        if result is None:
-            result = False
-            
-        logger.info(f"[SERVER_DEBUG] is_service_enabled({path}) -> service_state: {self.service_state}, result: {result}")
-        return result
-        
-    def get_enabled_services(self) -> List[str]:
-        """Get list of enabled service paths."""
-        return [path for path, enabled in self.service_state.items() if enabled]
+        return await self._repo.get_state(path)
 
-    def reload_state_from_disk(self):
-        """Reload service state from disk (useful when state file is modified externally)."""
-        logger.info("Reloading service state from disk...")
-        
-        # Store previous state to detect changes
-        previous_enabled_services = set(self.get_enabled_services())
-        
-        self._load_service_state()
-        
-        # Check if enabled services changed
-        current_enabled_services = set(self.get_enabled_services())
-        
+    async def get_enabled_services(self) -> list[str]:
+        """Get list of enabled service paths - queries repository directly.
+
+        Only returns active versions for health checks. Inactive versions
+        (those with is_active=False) are skipped since health checks should
+        only run on the currently active version of each server.
+        """
+        all_servers = await self._repo.list_all()
+        enabled_paths = []
+
+        # Extract state from list_all() response instead of N+1 queries
+        for path, server_info in all_servers.items():
+            if not server_info.get("is_enabled", False):
+                continue
+
+            # Skip inactive versions - only health check active versions
+            # Servers without version_group are single-version (implicitly active)
+            # Servers with version_group but is_active=False are inactive versions
+            if server_info.get("version_group") and not server_info.get("is_active", True):
+                continue
+
+            enabled_paths.append(path)
+
+        return enabled_paths
+
+    async def reload_state_from_disk(self):
+        """Reload service state from repository."""
+        logger.info("Reloading service state from repository...")
+
+        previous_enabled_services = set(await self.get_enabled_services())
+
+        # Reload from repository
+        await self._repo.load_all()
+
+        current_enabled_services = set(await self.get_enabled_services())
+
         if previous_enabled_services != current_enabled_services:
-            logger.info(f"Service state changes detected: {len(previous_enabled_services)} -> {len(current_enabled_services)} enabled services")
-            
-            # Regenerate nginx configuration due to state changes
+            logger.info(
+                f"Service state changes detected: {len(previous_enabled_services)} -> {len(current_enabled_services)} enabled services"
+            )
+
             try:
                 from ..core.nginx_service import nginx_service
+
                 enabled_servers = {
-                    service_path: self.get_server_info(service_path) 
-                    for service_path in self.get_enabled_services()
+                    service_path: await self.get_server_info(service_path)
+                    for service_path in await self.get_enabled_services()
                 }
-                nginx_service.generate_config(enabled_servers)
+                await nginx_service.generate_config_async(enabled_servers)
                 nginx_service.reload_nginx()
                 logger.info("Regenerated nginx config due to state reload")
             except Exception as e:
@@ -457,43 +416,408 @@ class ServerService:
         else:
             logger.info("No service state changes detected after reload")
 
+    async def update_rating(
+        self,
+        path: str,
+        username: str,
+        rating: int,
+    ) -> float:
+        """
+        Log a user rating for a server. If the user has already rated, update their rating.
 
-    def remove_server(self, path: str) -> bool:
-        """Remove a server from the registry and file system."""
-        # Check if server exists
-        if path not in self.registered_servers:
-            logger.error(f"Cannot remove server at path '{path}': not found in registry")
-            return False
+        Args:
+            path: server path
+            username: The user who submitted rating
+            rating: integer between 1-5
 
-        try:
-            # Remove from file system
-            filename = self._path_to_filename(path)
-            file_path = settings.servers_dir / filename
+        Return:
+            Updated average rating
 
-            if file_path.exists():
-                file_path.unlink()
-                logger.info(f"Removed server file: {file_path}")
-            else:
-                logger.warning(f"Server file not found: {file_path}")
+        Raises:
+            ValueError: If server not found or invalid rating
+        """
+        from . import rating_service
 
-            # Remove from in-memory registry
-            server_name = self.registered_servers[path].get('server_name', 'Unknown')
-            del self.registered_servers[path]
+        # Query repository directly instead of using cache
+        server_info = await self._repo.get(path)
+        if not server_info:
+            logger.error(f"Cannot update server at path '{path}': not found")
+            raise ValueError(f"Server not found at path: {path}")
 
-            # Remove from service state
-            if path in self.service_state:
-                del self.service_state[path]
+        # Validate rating using shared service
+        rating_service.validate_rating(rating)
 
-            # Persist updated state
-            self.save_service_state()
+        # Ensure rating_details is a list
+        if "rating_details" not in server_info or server_info["rating_details"] is None:
+            server_info["rating_details"] = []
 
-            logger.info(f"Successfully removed server '{server_name}' from path '{path}'")
+        # Update rating details using shared service
+        updated_details, is_new_rating = rating_service.update_rating_details(
+            server_info["rating_details"], username, rating
+        )
+        server_info["rating_details"] = updated_details
+
+        # Calculate average rating using shared service
+        server_info["num_stars"] = rating_service.calculate_average_rating(
+            server_info["rating_details"]
+        )
+
+        # Save to repository
+        await self._repo.update(path, server_info)
+
+        logger.info(
+            f"Updated rating for server {path}: user {username} rated {rating}, "
+            f"new average: {server_info['num_stars']:.2f}"
+        )
+        return server_info["num_stars"]
+
+    async def remove_server(self, path: str) -> bool:
+        """Remove a server and all its version documents from the registry.
+
+        Deletes the active document and any inactive version documents
+        with IDs matching `{path}:{version}` (e.g., /context7:v2.0.0).
+
+        Args:
+            path: Server base path (e.g., "/context7")
+
+        Returns:
+            True if at least one document was deleted
+        """
+        deleted_count = await self._repo.delete_with_versions(path)
+
+        if deleted_count > 0:
+            # Remove from search backend
+            try:
+                await self._search_repo.remove_entity(path)
+            except Exception as e:
+                logger.error(f"Failed to remove server {path} from search: {e}")
+
+        return deleted_count > 0
+
+    async def add_server_version(
+        self,
+        path: str,
+        version: str,
+        proxy_pass_url: str,
+        status: str = "stable",
+        is_default: bool = False,
+    ) -> bool:
+        """
+        Add a new version to an existing server.
+
+        Uses the separate-documents design where each version is a separate document:
+        - Active version uses `_id: "{path}"`
+        - Inactive versions use `_id: "{path}:{version}"`
+
+        Args:
+            path: Server path (e.g., "/context7")
+            version: Version identifier (e.g., "v2.0.0")
+            proxy_pass_url: Backend URL for this version
+            status: Version status (stable, deprecated, beta)
+            is_default: Set this as the default version
+
+        Returns:
+            True if version added successfully
+
+        Raises:
+            ValueError: If server not found or version already exists
+        """
+        # Get active server document
+        active_server = await self._repo.get(path)
+        if not active_server:
+            raise ValueError(f"Server not found: {path}")
+
+        # Derive version_group from path (e.g., "/context7" -> "context7")
+        version_group = path.strip("/").replace("/", "-")
+
+        # Initialize version metadata on active server if first multi-version setup
+        if not active_server.get("version_group"):
+            active_server["version"] = active_server.get("version", "v1.0.0")
+            active_server["is_active"] = True
+            active_server["version_group"] = version_group
+            active_server["other_version_ids"] = []
+            await self._repo.update(path, active_server)
+
+        # Check if version already exists
+        new_version_id = f"{path}:{version}"
+        existing_inactive = await self._repo.get(new_version_id)
+        if existing_inactive:
+            raise ValueError(f"Version {version} already exists for server {path}")
+
+        # Check if version matches active version
+        if active_server.get("version") == version:
+            raise ValueError(f"Version {version} already exists as active version")
+
+        # Create new version document (inactive by default)
+        new_version_doc = {
+            "path": new_version_id,
+            "server_name": active_server.get("server_name"),
+            "version": version,
+            "proxy_pass_url": proxy_pass_url,
+            "status": status,
+            "is_active": False,
+            "version_group": version_group,
+            "active_version_id": path,
+            "description": active_server.get("description", ""),
+            "tags": active_server.get("tags", []),
+            "supported_transports": active_server.get("supported_transports", []),
+            "is_enabled": active_server.get("is_enabled", False),
+        }
+
+        # Create the new version document
+        result = await self._repo.create(new_version_doc)
+
+        if result:
+            # Update active server's other_version_ids
+            other_versions = active_server.get("other_version_ids", [])
+            other_versions.append(new_version_id)
+            active_server["other_version_ids"] = other_versions
+            await self._repo.update(path, active_server)
+
+            # If is_default, swap this to be the active version
+            if is_default:
+                await self.set_default_version(path, version)
+
+            # Regenerate nginx config
+            await self._regenerate_nginx_config()
+            logger.info(f"Added version {version} to server {path}")
+
+        return result
+
+    async def remove_server_version(self, path: str, version: str) -> bool:
+        """
+        Remove a version from a server.
+
+        Uses separate-documents design: deletes the inactive version document.
+
+        Args:
+            path: Server path
+            version: Version to remove
+
+        Returns:
+            True if version removed successfully
+
+        Raises:
+            ValueError: If server not found, version not found, or trying to remove active
+        """
+        # Get active server document
+        active_server = await self._repo.get(path)
+        if not active_server:
+            raise ValueError(f"Server not found: {path}")
+
+        # Cannot remove active version
+        if active_server.get("version") == version:
+            raise ValueError(
+                f"Cannot remove active version {version}. Set a new active version first."
+            )
+
+        # Check if this is a single-version server
+        if not active_server.get("version_group"):
+            raise ValueError(f"Server {path} has no versions to remove")
+
+        # Find and remove the inactive version document
+        version_id = f"{path}:{version}"
+        inactive_version = await self._repo.get(version_id)
+        if not inactive_version:
+            raise ValueError(f"Version {version} not found for server {path}")
+
+        # Delete the inactive version document
+        result = await self._repo.delete(version_id)
+
+        if result:
+            # Update active server's other_version_ids
+            other_versions = active_server.get("other_version_ids", [])
+            if version_id in other_versions:
+                other_versions.remove(version_id)
+                active_server["other_version_ids"] = other_versions
+                await self._repo.update(path, active_server)
+
+            await self._regenerate_nginx_config()
+            logger.info(f"Removed version {version} from server {path}")
+
+        return result
+
+    async def set_default_version(self, path: str, version: str) -> bool:
+        """
+        Set the default (active) version for a server.
+
+        Uses separate-documents design: swaps documents by:
+        1. Current active becomes inactive with _id: "{path}:{current_version}"
+        2. Target inactive becomes active with _id: "{path}"
+
+        Args:
+            path: Server path
+            version: Version to set as active
+
+        Returns:
+            True if swap successful
+
+        Raises:
+            ValueError: If server or version not found
+        """
+        # Get current active document - try with and without trailing slash
+        current_active = await self._repo.get(path)
+        if not current_active and not path.endswith("/"):
+            path_with_slash = path + "/"
+            current_active = await self._repo.get(path_with_slash)
+            if current_active:
+                path = path_with_slash
+                logger.debug(f"Normalized path to {path} (added trailing slash)")
+        if not current_active:
+            raise ValueError(f"Server not found: {path}")
+
+        current_version = current_active.get("version", "v1.0.0")
+
+        # If already active, nothing to do
+        if current_version == version:
+            logger.info(f"Version {version} is already the active version")
             return True
 
+        # Check if this is a single-version server
+        if not current_active.get("version_group"):
+            raise ValueError(f"Server {path} has no other versions configured")
+
+        # Find target inactive version
+        target_version_id = f"{path}:{version}"
+        target_inactive = await self._repo.get(target_version_id)
+        if not target_inactive:
+            # List available versions
+            other_version_ids = current_active.get("other_version_ids", [])
+            available = [vid.split(":")[-1] for vid in other_version_ids]
+            raise ValueError(f"Version {version} not found. Available: {available}")
+
+        # Prepare new active doc (target becomes active with original path)
+        new_active = {**target_inactive}
+        new_active["path"] = path
+        new_active["is_active"] = True
+        new_active.pop("active_version_id", None)
+        # Update other_version_ids: remove target, add current
+        other_versions = list(current_active.get("other_version_ids", []))
+        if target_version_id in other_versions:
+            other_versions.remove(target_version_id)
+        new_inactive_id = f"{path}:{current_version}"
+        other_versions.append(new_inactive_id)
+        new_active["other_version_ids"] = other_versions
+
+        # Prepare new inactive doc (current becomes inactive with compound id)
+        new_inactive = {**current_active}
+        new_inactive["path"] = new_inactive_id
+        new_inactive["is_active"] = False
+        new_inactive["active_version_id"] = path
+        new_inactive.pop("other_version_ids", None)
+
+        # Execute swap: delete old docs, insert new docs
+        await self._repo.delete(path)
+        await self._repo.delete(target_version_id)
+        await self._repo.create(new_active)
+        await self._repo.create(new_inactive)
+
+        # Update search index: re-index with new active version
+        try:
+            is_enabled = new_active.get("is_enabled", False)
+            await self._search_repo.index_server(path, new_active, is_enabled)
+            logger.info(f"Updated search index for {path} with version {version}")
         except Exception as e:
-            logger.error(f"Failed to remove server at path '{path}': {e}", exc_info=True)
-            return False
+            logger.error(f"Failed to update search index after version swap: {e}")
+
+        await self._regenerate_nginx_config()
+        logger.info(f"Swapped active version from {current_version} to {version} for {path}")
+
+        # Trigger an immediate health check for the newly active version
+        try:
+            from ..health.service import health_service
+            asyncio.create_task(health_service.perform_immediate_health_check(path))
+            logger.info(f"Triggered background health check for {path} after version swap to {version}")
+        except Exception as e:
+            logger.error(f"Failed to trigger health check after version swap for {path}: {e}")
+
+        return True
+
+    async def get_server_versions(self, path: str) -> dict[str, Any]:
+        """
+        Get all versions for a server.
+
+        Uses separate-documents design: queries by version_group.
+
+        Args:
+            path: Server path
+
+        Returns:
+            Dictionary with version information
+
+        Raises:
+            ValueError: If server not found
+        """
+        # Get active server
+        active_server = await self._repo.get(path)
+        if not active_server:
+            raise ValueError(f"Server not found: {path}")
+
+        # Single-version server (no version_group)
+        if not active_server.get("version_group"):
+            return {
+                "path": path,
+                "default_version": active_server.get("version", "v1.0.0"),
+                "versions": [
+                    {
+                        "version": active_server.get("version", "v1.0.0"),
+                        "proxy_pass_url": active_server.get("proxy_pass_url"),
+                        "status": "stable",
+                        "is_default": True,
+                    }
+                ],
+            }
+
+        # Build versions list from active + inactive documents
+        versions = []
+
+        # Add active version
+        versions.append(
+            {
+                "version": active_server.get("version"),
+                "proxy_pass_url": active_server.get("proxy_pass_url"),
+                "status": active_server.get("status", "stable"),
+                "is_default": True,
+                "description": active_server.get("description"),
+            }
+        )
+
+        # Add inactive versions
+        other_version_ids = active_server.get("other_version_ids", [])
+        for version_id in other_version_ids:
+            inactive_doc = await self._repo.get(version_id)
+            if inactive_doc:
+                versions.append(
+                    {
+                        "version": inactive_doc.get("version"),
+                        "proxy_pass_url": inactive_doc.get("proxy_pass_url"),
+                        "status": inactive_doc.get("status", "stable"),
+                        "is_default": False,
+                        "description": inactive_doc.get("description"),
+                    }
+                )
+
+        return {"path": path, "default_version": active_server.get("version"), "versions": versions}
+
+    async def _regenerate_nginx_config(self) -> None:
+        """Regenerate nginx configuration for all enabled servers."""
+        try:
+            from ..core.nginx_service import nginx_service
+
+            enabled_servers = {}
+            for service_path in await self.get_enabled_services():
+                server_info = await self.get_server_info(service_path)
+                if server_info:
+                    enabled_servers[service_path] = server_info
+
+            await nginx_service.generate_config_async(enabled_servers)
+            nginx_service.reload_nginx()
+            logger.info("Regenerated nginx config after version change")
+
+        except Exception as e:
+            logger.error(f"Failed to regenerate nginx configuration: {e}")
+            raise
 
 
 # Global service instance
-server_service = ServerService() 
+server_service = ServerService()

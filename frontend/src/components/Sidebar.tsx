@@ -11,19 +11,27 @@ import {
   ChevronUpIcon,
   ClipboardIcon,
   CheckIcon,
-  ArrowDownTrayIcon
+  ArrowDownTrayIcon,
 } from '@heroicons/react/24/outline';
-import { useServerStats } from '../hooks/useServerStats';
 import { useAuth } from '../contexts/AuthContext';
 import axios from 'axios';
 
 interface SidebarProps {
   sidebarOpen: boolean;
   setSidebarOpen: (open: boolean) => void;
+  stats: {
+    total: number;
+    enabled: number;
+    disabled: number;
+    withIssues: number;
+  };
+  activeFilter: string;
+  setActiveFilter: (filter: string) => void;
 }
 
-const Sidebar: React.FC<SidebarProps> = ({ sidebarOpen, setSidebarOpen }) => {
-  const { stats, activeFilter, setActiveFilter } = useServerStats();
+
+const Sidebar: React.FC<SidebarProps> = ({ sidebarOpen, setSidebarOpen, stats, activeFilter, setActiveFilter }) => {
+  // const { stats, activeFilter, setActiveFilter } = useServerStats();
   const { user } = useAuth();
   const location = useLocation();
   const [showScopes, setShowScopes] = useState(false);
@@ -62,21 +70,32 @@ const Sidebar: React.FC<SidebarProps> = ({ sidebarOpen, setSidebarOpen }) => {
     return scopeMappings[scope] || 'Custom permission scope';
   };
 
-  const fetchAdminTokens = async () => {
-    setLoading(true);
-    setError('');
-    try {
-      const response = await axios.get('/api/admin/tokens');
-      if (response.data.success) {
-        setTokenData(response.data);
-        setShowTokenModal(true);
-      }
-    } catch (err: any) {
-      setError(err.response?.data?.detail || 'Failed to retrieve tokens');
-    } finally {
-      setLoading(false);
+const fetchAdminTokens = async () => {
+  setLoading(true);
+  setError('');
+  try {
+    const requestData = {
+      description: 'Generated via sidebar',
+      expires_in_hours: 8,
+    };
+    
+    const response = await axios.post('/api/tokens/generate', requestData, {
+      headers: {
+        'Content-Type': 'application/json',
+      },
+    });
+    
+    if (response.data.success) {
+      setTokenData(response.data);
+      setShowTokenModal(true);
     }
-  };
+  } catch (err: any) {
+    setError(err.response?.data?.detail || 'Failed to generate token');
+  } finally {
+    setLoading(false);
+  }
+};
+
 
   const handleCopyTokens = async () => {
     if (!tokenData) return;
@@ -228,31 +247,29 @@ const Sidebar: React.FC<SidebarProps> = ({ sidebarOpen, setSidebarOpen }) => {
                     )}
                   </div>
 
-                  {/* Admin JWT Token Button */}
-                  {user.is_admin && (
-                    <div className="mb-2">
-                      <button
-                        onClick={fetchAdminTokens}
-                        disabled={loading}
-                        className="w-full flex items-center justify-center space-x-2 px-3 py-2 rounded-lg text-xs font-medium transition-colors bg-purple-100 dark:bg-purple-900 text-purple-700 dark:text-purple-300 hover:bg-purple-200 dark:hover:bg-purple-800 disabled:opacity-50 disabled:cursor-not-allowed"
-                      >
-                        {loading ? (
-                          <>
-                            <div className="animate-spin rounded-full h-3 w-3 border-b-2 border-purple-700 dark:border-purple-300"></div>
-                            <span>Loading...</span>
-                          </>
-                        ) : (
-                          <>
-                            <KeyIcon className="h-3 w-3" />
-                            <span>Get JWT Token</span>
-                          </>
-                        )}
-                      </button>
-                      {error && (
-                        <p className="mt-1 text-xs text-red-600 dark:text-red-400">{error}</p>
+                  {/* JWT Token Button - Available to all users */}
+                  <div className="mb-2">
+                    <button
+                      onClick={fetchAdminTokens}
+                      disabled={loading}
+                      className="w-full flex items-center justify-center space-x-2 px-3 py-2 rounded-lg text-xs font-medium transition-colors bg-purple-100 dark:bg-purple-900 text-purple-700 dark:text-purple-300 hover:bg-purple-200 dark:hover:bg-purple-800 disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {loading ? (
+                        <>
+                          <div className="animate-spin rounded-full h-3 w-3 border-b-2 border-purple-700 dark:border-purple-300"></div>
+                          <span>Loading...</span>
+                        </>
+                      ) : (
+                        <>
+                          <KeyIcon className="h-3 w-3" />
+                          <span>Get JWT Token</span>
+                        </>
                       )}
-                    </div>
-                  )}
+                    </button>
+                    {error && (
+                      <p className="mt-1 text-xs text-red-600 dark:text-red-400">{error}</p>
+                    )}
+                  </div>
 
                   {/* Scopes toggle */}
                   {!user.is_admin && user.scopes && user.scopes.length > 0 && (
@@ -461,7 +478,7 @@ const Sidebar: React.FC<SidebarProps> = ({ sidebarOpen, setSidebarOpen }) => {
                     as="h3"
                     className="text-lg font-medium leading-6 text-gray-900 dark:text-white mb-4"
                   >
-                    Keycloak Admin Tokens
+                    JWT Access Token
                   </Dialog.Title>
 
                   {tokenData && (

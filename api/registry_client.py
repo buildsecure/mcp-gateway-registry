@@ -35,6 +35,7 @@ class HealthStatus(str, Enum):
     HEALTHY = "healthy"
     UNHEALTHY = "unhealthy"
     UNKNOWN = "unknown"
+    DISABLED = "disabled"
 
 
 class ServiceRegistration(BaseModel):
@@ -58,12 +59,27 @@ class InternalServiceRegistration(BaseModel):
     name: Optional[str] = Field(None, description="Service name")
     description: Optional[str] = Field(None, description="Service description")
     proxy_pass_url: Optional[str] = Field(None, description="Proxy pass URL")
+    version: Optional[str] = Field(None, description="Server version (e.g., v1.0.0, v2.0.0)")
+    status: Optional[str] = Field(None, description="Version status (stable, beta, deprecated)")
     auth_provider: Optional[str] = Field(None, description="Authentication provider")
     auth_type: Optional[str] = Field(None, description="Authentication type")
     supported_transports: Optional[List[str]] = Field(None, description="Supported transports")
     headers: Optional[Dict[str, str]] = Field(None, description="Custom headers")
     tool_list_json: Optional[str] = Field(None, description="Tool list as JSON string")
+    tags: Optional[List[str]] = Field(None, description="Categorization tags")
     overwrite: Optional[bool] = Field(False, description="Overwrite if exists")
+    mcp_endpoint: Optional[str] = Field(
+        None,
+        description="Full URL for the MCP streamable-http endpoint (overrides proxy_pass_url + /mcp)"
+    )
+    sse_endpoint: Optional[str] = Field(
+        None,
+        description="Full URL for the SSE endpoint (overrides proxy_pass_url + /sse)"
+    )
+    metadata: Optional[Dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Additional custom metadata for organization, compliance, or integration purposes"
+    )
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -121,10 +137,59 @@ class ErrorResponse(BaseModel):
     request_id: Optional[str] = Field(None, description="Request ID")
 
 
+class SecurityScanResult(BaseModel):
+    """Security scan result model."""
+
+    analysis_results: Dict[str, Any] = Field(..., description="Analysis results by analyzer")
+    tool_results: List[Dict[str, Any]] = Field(..., description="Detailed tool scan results")
+
+
+class RescanResponse(BaseModel):
+    """Server rescan response model."""
+
+    server_url: str = Field(..., description="Server URL that was scanned")
+    server_path: str = Field(..., description="Server path")
+    scan_timestamp: str = Field(..., description="Scan timestamp")
+    is_safe: bool = Field(..., description="Whether server is safe")
+    critical_issues: int = Field(..., description="Number of critical issues")
+    high_severity: int = Field(..., description="Number of high severity issues")
+    medium_severity: int = Field(..., description="Number of medium severity issues")
+    low_severity: int = Field(..., description="Number of low severity issues")
+    analyzers_used: List[str] = Field(..., description="Analyzers used in scan")
+    scan_failed: bool = Field(..., description="Whether scan failed")
+    error_message: Optional[str] = Field(None, description="Error message if scan failed")
+    raw_output: Optional[Dict[str, Any]] = Field(None, description="Raw scan output")
+
+
+class AgentSecurityScanResponse(BaseModel):
+    """Agent security scan results response model."""
+
+    analysis_results: Dict[str, Any] = Field(default_factory=dict, description="Analysis results by analyzer")
+    scan_results: Dict[str, Any] = Field(default_factory=dict, description="Scan results and metadata")
+
+
+class AgentRescanResponse(BaseModel):
+    """Agent rescan response model."""
+
+    agent_path: str = Field(..., description="Agent path")
+    agent_url: str = Field(..., description="Agent URL that was scanned")
+    scan_timestamp: str = Field(..., description="Scan timestamp")
+    is_safe: bool = Field(..., description="Whether agent is safe")
+    critical_issues: int = Field(..., description="Number of critical issues")
+    high_severity: int = Field(..., description="Number of high severity issues")
+    medium_severity: int = Field(..., description="Number of medium severity issues")
+    low_severity: int = Field(..., description="Number of low severity issues")
+    analyzers_used: List[str] = Field(..., description="Analyzers used in scan")
+    scan_failed: bool = Field(..., description="Whether scan failed")
+    error_message: Optional[str] = Field(None, description="Error message if scan failed")
+    output_file: Optional[str] = Field(None, description="Path to scan output file")
+
+
 class GroupListResponse(BaseModel):
     """Group list response model."""
 
     groups: List[Dict[str, Any]] = Field(..., description="List of groups")
+    total: int = Field(..., description="Total number of groups")
 
 
 # Agent Management Models
@@ -142,6 +207,18 @@ class AgentVisibility(str, Enum):
     PUBLIC = "public"
     PRIVATE = "private"
     GROUP_RESTRICTED = "group-restricted"
+
+
+class Provider(BaseModel):
+    """
+    A2A Agent Provider information.
+
+    Represents the service provider of an agent with organization name and website URL.
+    Per A2A specification, if provider is present, both organization and url are required.
+    """
+
+    organization: str = Field(..., description="Provider organization name")
+    url: str = Field(..., description="Provider website or documentation URL")
 
 
 class SecuritySchemeType(str, Enum):
@@ -232,7 +309,7 @@ class AgentRegistration(BaseModel):
 
     # Optional A2A fields
     preferred_transport: Optional[str] = Field("JSONRPC", alias="preferredTransport", description="Preferred transport protocol: JSONRPC, GRPC, HTTP+JSON")
-    provider: Optional[Dict[str, str]] = Field(None, description="Agent provider information {organization, url}")
+    provider: Optional[Provider] = Field(None, description="Agent provider information per A2A spec")
     icon_url: Optional[str] = Field(None, alias="iconUrl", description="Agent icon URL")
     documentation_url: Optional[str] = Field(None, alias="documentationUrl", description="Documentation URL")
     security_schemes: Dict[str, SecurityScheme] = Field(default_factory=dict, alias="securitySchemes", description="Supported authentication methods")
@@ -265,7 +342,7 @@ class AgentCard(BaseModel):
     path: str = Field(..., description="Agent path")
     url: str = Field(..., description="Agent URL")
     num_skills: int = Field(..., description="Number of skills")
-    registered_at: datetime = Field(..., description="Registration timestamp")
+    registered_at: Optional[datetime] = Field(None, description="Registration timestamp")
     is_enabled: bool = Field(..., description="Whether agent is enabled")
 
 
@@ -316,7 +393,7 @@ class AgentDetail(BaseModel):
 
     # Optional A2A fields
     preferred_transport: Optional[str] = Field("JSONRPC", alias="preferredTransport", description="Preferred transport protocol: JSONRPC, GRPC, HTTP+JSON")
-    provider: Optional[str] = Field(None, description="Agent provider/author")
+    provider: Optional[Provider] = Field(None, description="Agent provider information per A2A spec")
     icon_url: Optional[str] = Field(None, alias="iconUrl", description="Agent icon URL")
     documentation_url: Optional[str] = Field(None, alias="documentationUrl", description="Documentation URL")
     security_schemes: Dict[str, SecurityScheme] = Field(default_factory=dict, alias="securitySchemes", description="Supported authentication methods")
@@ -355,11 +432,16 @@ class AgentListItem(BaseModel):
     tags: List[str] = Field(default_factory=list, description="Categorization tags")
     skills: List[str] = Field(default_factory=list, description="Skill names")
     num_skills: int = Field(default=0, alias="numSkills", description="Number of skills")
-    num_stars: int = Field(default=0, alias="numStars", description="Community rating")
+    num_stars: float = Field(default=0.0, alias="numStars", description="Average community rating (0.0-5.0)")
     is_enabled: bool = Field(default=False, alias="isEnabled", description="Whether agent is enabled")
     provider: Optional[str] = Field(None, description="Agent provider")
     streaming: bool = Field(default=False, description="Supports streaming")
     trust_level: str = Field(default="unverified", alias="trustLevel", description="Trust level")
+    sync_metadata: Optional[Dict[str, Any]] = Field(
+        default=None,
+        alias="syncMetadata",
+        description="Federation sync metadata for items from peer registries",
+    )
 
     class Config:
         populate_by_name = True  # Allow both snake_case and camelCase on input
@@ -403,18 +485,273 @@ class AgentDiscoveryResponse(BaseModel):
 
 
 class SemanticDiscoveredAgent(BaseModel):
-    """Semantically discovered agent model."""
+    """Semantically discovered agent model with full AgentCard fields."""
 
+    # Core identification
     path: str = Field(..., description="Agent path")
     name: str = Field(..., description="Agent name")
-    relevance_score: float = Field(..., description="Semantic similarity score (0.0 to 1.0)")
     description: str = Field(..., description="Agent description")
+    url: str = Field(..., description="Agent endpoint URL")
+
+    # Semantic search relevance
+    relevance_score: float = Field(..., description="Semantic similarity score")
+
+    # Agent metadata
+    tags: List[str] = Field(default_factory=list, description="Agent tags")
+    skills: List[Dict[str, Any]] = Field(default_factory=list, description="Agent skills")
+    provider: Optional[Dict[str, str]] = Field(None, description="Provider information")
+    capabilities: Dict[str, Any] = Field(default_factory=dict, description="Agent capabilities")
+    trust_level: str = Field("unverified", description="Trust level")
+    num_stars: float = Field(0.0, description="Average rating")
+    version: Optional[str] = Field(None, description="Agent version")
+
+    # Security and authentication
+    security_schemes: Dict[str, Any] = Field(default_factory=dict, description="Security schemes")
+
+    # Timestamps
+    created_at: Optional[str] = Field(None, description="Creation timestamp")
+    updated_at: Optional[str] = Field(None, description="Last update timestamp")
+
+    class Config:
+        extra = "allow"  # Allow additional fields from API
 
 
 class AgentSemanticDiscoveryResponse(BaseModel):
     """Agent semantic discovery response model."""
 
     agents: List[SemanticDiscoveredAgent] = Field(..., description="Semantically discovered agents")
+
+
+class MatchingToolResult(BaseModel):
+    """Tool matching result with optional schema for display."""
+
+    tool_name: str = Field(..., description="Tool name")
+    description: Optional[str] = Field(None, description="Tool description")
+    relevance_score: float = Field(0.0, ge=0.0, le=1.0, description="Relevance score")
+    match_context: Optional[str] = Field(None, description="Why this tool matched")
+    inputSchema: Optional[Dict[str, Any]] = Field(None, description="JSON Schema for tool input parameters")
+
+
+class SyncMetadata(BaseModel):
+    """Metadata for items synced from peer registries."""
+
+    is_federated: bool = Field(False, description="Whether this is from a federated registry")
+    source_peer_id: Optional[str] = Field(None, description="Source peer registry ID")
+    synced_at: Optional[str] = Field(None, description="When item was synced")
+    original_path: Optional[str] = Field(None, description="Original path on source registry")
+    is_orphaned: bool = Field(False, description="Whether item is orphaned")
+    orphaned_at: Optional[str] = Field(None, description="When item became orphaned")
+    is_read_only: bool = Field(True, description="Whether item is read-only")
+
+
+class SemanticDiscoveredServer(BaseModel):
+    """Semantically discovered server model."""
+
+    path: str = Field(..., description="Server path")
+    server_name: str = Field(..., description="Server name")
+    relevance_score: float = Field(..., description="Semantic similarity score")
+    description: Optional[str] = Field(None, description="Server description")
+    tags: List[str] = Field(default_factory=list, description="Server tags")
+    num_tools: int = Field(0, description="Number of tools")
+    is_enabled: bool = Field(False, description="Whether server is enabled")
+    match_context: Optional[str] = Field(None, description="Why this matched")
+    matching_tools: List[MatchingToolResult] = Field(default_factory=list, description="Matching tools")
+    sync_metadata: Optional[SyncMetadata] = Field(None, description="Sync metadata for federated items")
+    # Endpoint URL for agent connectivity (computed based on deployment mode)
+    endpoint_url: Optional[str] = Field(None, description="URL for agents to connect to this MCP server")
+    # Raw endpoint fields (for advanced use cases)
+    proxy_pass_url: Optional[str] = Field(None, description="Base URL for the MCP server backend (internal)")
+    mcp_endpoint: Optional[str] = Field(None, description="Explicit streamable-http endpoint URL")
+    sse_endpoint: Optional[str] = Field(None, description="Explicit SSE endpoint URL")
+    supported_transports: List[str] = Field(default_factory=list, description="Supported transport types")
+
+
+class ToolSearchResult(BaseModel):
+    """Tool search result model."""
+
+    server_path: str = Field(..., description="Parent server path")
+    server_name: str = Field(..., description="Parent server name")
+    tool_name: str = Field(..., description="Tool name")
+    description: Optional[str] = Field(None, description="Tool description")
+    inputSchema: Optional[Dict[str, Any]] = Field(None, description="JSON Schema for tool input")
+    relevance_score: float = Field(..., ge=0.0, le=1.0, description="Relevance score")
+    match_context: Optional[str] = Field(None, description="Why this tool matched")
+    # Endpoint URL for the parent MCP server
+    endpoint_url: Optional[str] = Field(None, description="URL for agents to connect to the parent MCP server")
+
+
+class AgentSearchResult(BaseModel):
+    """Agent search result with minimal top-level fields.
+
+    Only search-specific fields are at the top level. All agent details
+    (name, description, url, skills, etc.) are in the agent_card.
+    """
+
+    path: str = Field(..., description="Agent path for identification")
+    relevance_score: float = Field(..., ge=0.0, le=1.0, description="Relevance score")
+    match_context: Optional[str] = Field(None, description="Why this agent matched")
+    agent_card: Dict[str, Any] = Field(..., description="Full agent card with all details")
+
+
+class SkillSearchResult(BaseModel):
+    """Skill search result model."""
+
+    path: str = Field(..., description="Skill path")
+    skill_name: str = Field(..., description="Skill name")
+    description: Optional[str] = Field(None, description="Skill description")
+    tags: List[str] = Field(default_factory=list, description="Skill tags")
+    skill_md_url: Optional[str] = Field(None, description="Skill markdown URL")
+    skill_md_raw_url: Optional[str] = Field(None, description="Skill markdown raw URL")
+    version: Optional[str] = Field(None, description="Skill version")
+    author: Optional[str] = Field(None, description="Skill author")
+    visibility: Optional[str] = Field(None, description="Visibility setting")
+    owner: Optional[str] = Field(None, description="Skill owner")
+    is_enabled: bool = Field(False, description="Whether skill is enabled")
+    health_status: str = Field("unknown", description="Health status")
+    last_checked_time: Optional[str] = Field(None, description="Last health check time")
+    relevance_score: float = Field(..., ge=0.0, le=1.0, description="Relevance score")
+    match_context: Optional[str] = Field(None, description="Why this skill matched")
+
+
+class VirtualServerSearchResult(BaseModel):
+    """Virtual server search result model."""
+
+    path: str = Field(..., description="Virtual server path")
+    server_name: str = Field(..., description="Virtual server name")
+    description: Optional[str] = Field(None, description="Virtual server description")
+    tags: List[str] = Field(default_factory=list, description="Virtual server tags")
+    num_tools: int = Field(0, description="Number of tools")
+    backend_count: int = Field(0, description="Number of backend servers")
+    backend_paths: List[str] = Field(default_factory=list, description="Backend server paths")
+    is_enabled: bool = Field(False, description="Whether virtual server is enabled")
+    relevance_score: float = Field(..., ge=0.0, le=1.0, description="Relevance score")
+    match_context: Optional[str] = Field(None, description="Why this matched")
+    matching_tools: List[MatchingToolResult] = Field(default_factory=list, description="Matching tools")
+    # Endpoint URL for agent connectivity
+    endpoint_url: Optional[str] = Field(None, description="URL for agents to connect to this virtual MCP server")
+
+
+class ToolMapping(BaseModel):
+    """Tool mapping for virtual MCP servers."""
+
+    tool_name: str = Field(..., description="Original tool name on backend server")
+    alias: Optional[str] = Field(None, description="Renamed tool name in virtual server")
+    backend_server_path: str = Field(..., description="Backend server path (e.g., /github)")
+    backend_version: Optional[str] = Field(None, description="Pin to specific backend version")
+    description_override: Optional[str] = Field(None, description="Override tool description")
+
+
+class ToolScopeOverride(BaseModel):
+    """Per-tool scope override for access control."""
+
+    tool_alias: str = Field(..., description="Tool alias or name")
+    required_scopes: List[str] = Field(default_factory=list, description="Required scopes for this tool")
+
+
+class VirtualServerCreateRequest(BaseModel):
+    """Request to create a virtual MCP server."""
+
+    path: str = Field(..., description="Virtual server path (e.g., /virtual/dev-tools)")
+    server_name: str = Field(..., description="Display name for the virtual server")
+    description: Optional[str] = Field(None, description="Virtual server description")
+    tool_mappings: List[ToolMapping] = Field(..., min_length=1, description="Tool mappings (at least one)")
+    required_scopes: List[str] = Field(default_factory=list, description="Server-level required scopes")
+    tool_scope_overrides: List[ToolScopeOverride] = Field(default_factory=list, description="Per-tool scope overrides")
+    tags: List[str] = Field(default_factory=list, description="Tags for categorization")
+    supported_transports: List[str] = Field(default_factory=lambda: ["streamable-http"], description="Supported transports")
+    is_enabled: bool = Field(True, description="Whether to enable on creation")
+
+
+class VirtualServerConfig(BaseModel):
+    """Full virtual MCP server configuration."""
+
+    path: str = Field(..., description="Virtual server path")
+    server_name: str = Field(..., description="Display name")
+    description: Optional[str] = Field(None, description="Description")
+    tool_mappings: List[ToolMapping] = Field(default_factory=list, description="Tool mappings")
+    required_scopes: List[str] = Field(default_factory=list, description="Server-level scopes")
+    tool_scope_overrides: List[ToolScopeOverride] = Field(default_factory=list, description="Per-tool scope overrides")
+    tags: List[str] = Field(default_factory=list, description="Tags")
+    supported_transports: List[str] = Field(default_factory=list, description="Supported transports")
+    is_enabled: bool = Field(False, description="Whether enabled")
+    num_stars: float = Field(0.0, description="Average rating")
+    rating_details: List[Dict[str, Any]] = Field(default_factory=list, description="Individual ratings")
+    created_by: Optional[str] = Field(None, description="Creator username")
+    created_at: Optional[str] = Field(None, description="Creation timestamp")
+    updated_at: Optional[str] = Field(None, description="Last update timestamp")
+
+
+class VirtualServerListResponse(BaseModel):
+    """Response for listing virtual servers."""
+
+    virtual_servers: List[VirtualServerConfig] = Field(default_factory=list, description="Virtual servers")
+    total: int = Field(0, description="Total count")
+
+
+class VirtualServerToggleResponse(BaseModel):
+    """Response from toggling a virtual server."""
+
+    path: str = Field(..., description="Virtual server path")
+    is_enabled: bool = Field(..., description="New enabled state")
+    message: str = Field(..., description="Status message")
+
+
+class VirtualServerDeleteResponse(BaseModel):
+    """Response from deleting a virtual server."""
+
+    path: str = Field(..., description="Deleted virtual server path")
+    message: str = Field(..., description="Status message")
+
+
+class SemanticSearchResponse(BaseModel):
+    """Comprehensive semantic search response with all entity types."""
+
+    query: str = Field(..., description="Search query")
+    search_mode: str = Field("hybrid", description="Search mode: hybrid or lexical-only")
+    servers: List[SemanticDiscoveredServer] = Field(default_factory=list, description="Matching servers")
+    tools: List[ToolSearchResult] = Field(default_factory=list, description="Matching tools")
+    agents: List[AgentSearchResult] = Field(default_factory=list, description="Matching agents")
+    skills: List[SkillSearchResult] = Field(default_factory=list, description="Matching skills")
+    virtual_servers: List[VirtualServerSearchResult] = Field(default_factory=list, description="Matching virtual servers")
+    total_servers: int = Field(0, description="Total server count")
+    total_tools: int = Field(0, description="Total tool count")
+    total_agents: int = Field(0, description="Total agent count")
+    total_skills: int = Field(0, description="Total skill count")
+    total_virtual_servers: int = Field(0, description="Total virtual server count")
+
+
+class ServerSemanticSearchResponse(BaseModel):
+    """Server semantic search response model (legacy, use SemanticSearchResponse)."""
+
+    query: str = Field(..., description="Search query")
+    servers: List[SemanticDiscoveredServer] = Field(default_factory=list, description="Matching servers")
+
+
+class RatingDetail(BaseModel):
+    """Individual rating detail."""
+
+    user: str = Field(..., description="Username who submitted the rating")
+    rating: int = Field(..., ge=1, le=5, description="Rating value (1-5 stars)")
+
+
+class RatingRequest(BaseModel):
+    """Rating submission request."""
+
+    rating: int = Field(..., ge=1, le=5, description="Rating value (1-5 stars)")
+
+
+class RatingResponse(BaseModel):
+    """Rating submission response."""
+
+    message: str = Field(..., description="Success message")
+    average_rating: float = Field(..., ge=1.0, le=5.0, description="Updated average rating")
+
+
+class RatingInfoResponse(BaseModel):
+    """Rating information response."""
+
+    num_stars: float = Field(..., ge=0.0, le=5.0, description="Average rating (0.0 if no ratings)")
+    rating_details: List[RatingDetail] = Field(..., description="Individual ratings (max 100)")
 
 
 # Anthropic Registry API Models (v0.1)
@@ -518,6 +855,180 @@ class AnthropicErrorResponse(BaseModel):
     error: str = Field(..., description="Error message")
 
 
+# Management API Models (IAM/User Management)
+
+
+class M2MAccountRequest(BaseModel):
+    """Request model for creating M2M service account."""
+
+    name: str = Field(..., min_length=1, description="Service account name/client ID")
+    groups: List[str] = Field(..., min_length=1, description="List of group names")
+    description: Optional[str] = Field(None, description="Account description")
+
+
+class HumanUserRequest(BaseModel):
+    """Request model for creating human user account."""
+
+    username: str = Field(..., min_length=1, description="Username")
+    email: str = Field(..., description="Email address")
+    first_name: str = Field(..., min_length=1, description="First name")
+    last_name: str = Field(..., min_length=1, description="Last name")
+    groups: List[str] = Field(..., min_length=1, description="List of group names")
+    password: Optional[str] = Field(None, description="Initial password")
+
+
+class UserSummary(BaseModel):
+    """User summary model."""
+
+    id: str = Field(..., description="User ID")
+    username: str = Field(..., description="Username")
+    email: Optional[str] = Field(None, description="Email address")
+    firstName: Optional[str] = Field(None, description="First name")
+    lastName: Optional[str] = Field(None, description="Last name")
+    enabled: bool = Field(True, description="Whether user is enabled")
+    groups: List[str] = Field(default_factory=list, description="User groups")
+
+
+class UserListResponse(BaseModel):
+    """Response model for list users endpoint."""
+
+    users: List[UserSummary] = Field(default_factory=list, description="List of users")
+    total: int = Field(..., description="Total number of users")
+
+
+class UserDeleteResponse(BaseModel):
+    """Response model for delete user endpoint."""
+
+    username: str = Field(..., description="Deleted username")
+    deleted: bool = Field(True, description="Deletion status")
+
+
+class M2MAccountResponse(BaseModel):
+    """Response model for M2M account creation."""
+
+    client_id: str = Field(..., description="Client ID (app ID in Entra)")
+    client_secret: str = Field(..., description="Client secret")
+    groups: List[str] = Field(default_factory=list, description="Assigned groups")
+    client_uuid: Optional[str] = Field(None, description="Client UUID (Entra app object ID)")
+    service_principal_id: Optional[str] = Field(None, description="Service principal ID (Entra)")
+
+
+class GroupCreateRequest(BaseModel):
+    """Request model for creating a Keycloak group."""
+
+    name: str = Field(..., min_length=1, description="Group name")
+    description: Optional[str] = Field(None, description="Group description")
+
+
+class GroupSummary(BaseModel):
+    """Group summary model."""
+
+    id: str = Field(..., description="Group ID")
+    name: str = Field(..., description="Group name")
+    path: str = Field(..., description="Group path")
+    attributes: Optional[Dict[str, Any]] = Field(None, description="Group attributes")
+
+
+class GroupSyncStatusResponse(BaseModel):
+    """Response model for list groups endpoint with sync status."""
+
+    keycloak_groups: List[Dict[str, Any]] = Field(default_factory=list, description="Groups from Keycloak")
+    scopes_groups: Dict[str, Any] = Field(default_factory=dict, description="Groups from scopes storage")
+    synchronized: List[str] = Field(default_factory=list, description="Groups in both Keycloak and scopes")
+    keycloak_only: List[str] = Field(default_factory=list, description="Groups only in Keycloak")
+    scopes_only: List[str] = Field(default_factory=list, description="Groups only in scopes")
+
+
+class GroupDeleteResponse(BaseModel):
+    """Response model for delete group endpoint."""
+
+    name: str = Field(..., description="Deleted group name")
+    deleted: bool = Field(True, description="Deletion status")
+
+
+# ==========================================
+# Agent Skills Models
+# ==========================================
+
+
+class SkillRegistrationRequest(BaseModel):
+    """Request model for registering a skill."""
+
+    name: str = Field(..., description="Skill name (lowercase alphanumeric with hyphens)")
+    skill_md_url: str = Field(..., description="URL to SKILL.md file")
+    description: Optional[str] = Field(None, description="Skill description")
+    tags: List[str] = Field(default_factory=list, description="Tags for categorization")
+    visibility: str = Field(default="public", description="Visibility: public, private, group")
+    allowed_groups: List[str] = Field(default_factory=list, description="Groups for group visibility")
+
+
+class SkillCard(BaseModel):
+    """Response model for a skill."""
+
+    name: str = Field(..., description="Skill name")
+    path: str = Field(..., description="Skill path (e.g., /skills/pdf-processing)")
+    description: Optional[str] = Field(None, description="Skill description")
+    skill_md_url: str = Field(..., description="URL to SKILL.md file")
+    skill_md_raw_url: Optional[str] = Field(None, description="Raw content URL")
+    version: Optional[str] = Field(None, description="Skill version")
+    author: Optional[str] = Field(None, description="Skill author")
+    visibility: str = Field(default="public", description="Visibility level")
+    is_enabled: bool = Field(default=True, description="Whether skill is enabled")
+    tags: List[str] = Field(default_factory=list, description="Tags")
+    owner: Optional[str] = Field(None, description="Skill owner")
+    registry_name: Optional[str] = Field(None, description="Source registry")
+    num_stars: float = Field(default=0, description="Average rating")
+    health_status: str = Field(default="unknown", description="Health status")
+    created_at: Optional[str] = Field(None, description="Creation timestamp")
+    updated_at: Optional[str] = Field(None, description="Last update timestamp")
+
+
+class SkillListResponse(BaseModel):
+    """Response model for listing skills."""
+
+    skills: List[SkillCard] = Field(default_factory=list, description="List of skills")
+    total_count: int = Field(0, description="Total number of skills")
+
+
+class SkillHealthResponse(BaseModel):
+    """Response model for skill health check."""
+
+    path: str = Field(..., description="Skill path")
+    healthy: bool = Field(..., description="Whether SKILL.md is accessible")
+    status_code: Optional[int] = Field(None, description="HTTP status code")
+    error: Optional[str] = Field(None, description="Error message if unhealthy")
+    response_time_ms: Optional[float] = Field(None, description="Response time in ms")
+
+
+class SkillContentResponse(BaseModel):
+    """Response model for skill content."""
+
+    content: str = Field(..., description="SKILL.md content")
+    url: str = Field(..., description="URL content was fetched from")
+
+
+class SkillSearchResponse(BaseModel):
+    """Response model for skill search."""
+
+    query: str = Field(..., description="Search query")
+    skills: List[Dict[str, Any]] = Field(default_factory=list, description="Matching skills")
+    total_count: int = Field(0, description="Total matches")
+
+
+class SkillToggleResponse(BaseModel):
+    """Response model for skill toggle."""
+
+    path: str = Field(..., description="Skill path")
+    is_enabled: bool = Field(..., description="New enabled state")
+
+
+class SkillRatingResponse(BaseModel):
+    """Response model for skill rating."""
+
+    num_stars: float = Field(..., description="Average rating")
+    rating_details: List[Dict[str, Any]] = Field(default_factory=list, description="Individual ratings")
+
+
 class RegistryClient:
     """
     MCP Gateway Registry API client.
@@ -526,6 +1037,7 @@ class RegistryClient:
     - Server Management: registration, removal, toggling, health checks
     - Group Management: create, delete, list groups
     - Agent Management: register, update, delete, discover agents (A2A)
+    - Management API: IAM/user management, M2M accounts, user CRUD operations
 
     Authentication is handled via JWT tokens passed to the constructor.
     """
@@ -588,16 +1100,25 @@ class RegistryClient:
         logger.debug(f"{method} {url}")
 
         # Determine content type based on endpoint
-        # Agent registration uses JSON, server registration uses form data
-        if endpoint == "/api/agents/register":
-            # Send as JSON for agent registration
+        # Agent, Management, Search, Federation, Skills, Virtual Servers, version, and group import endpoints use JSON
+        # Server registration uses form data
+        if (endpoint.startswith("/api/agents") or
+            endpoint.startswith("/api/management") or
+            endpoint.startswith("/api/search") or
+            endpoint.startswith("/api/federation") or
+            endpoint.startswith("/api/peers") or
+            endpoint.startswith("/api/skills") or
+            endpoint.startswith("/api/virtual-servers") or
+            endpoint == "/api/servers/groups/import" or
+            "/versions" in endpoint):
+            # Send as JSON for agent, management, search, federation, and import endpoints
             response = requests.request(
                 method=method,
                 url=url,
                 headers=headers,
                 json=data,
                 params=params,
-                timeout=30
+                timeout=120
             )
         else:
             # Send as form-encoded for server registration
@@ -607,7 +1128,7 @@ class RegistryClient:
                 headers=headers,
                 data=data,
                 params=params,
-                timeout=30
+                timeout=120
             )
 
         try:
@@ -641,10 +1162,21 @@ class RegistryClient:
         """
         logger.info(f"Registering service: {registration.service_path}")
 
+        # Convert model to dict
+        data = registration.model_dump(exclude_none=True, by_alias=True)
+
+        # Convert tags list to comma-separated string for form encoding
+        if "tags" in data and isinstance(data["tags"], list):
+            data["tags"] = ",".join(data["tags"])
+
+        # Convert metadata dict to JSON string for form encoding
+        if "metadata" in data and isinstance(data["metadata"], dict):
+            data["metadata"] = json.dumps(data["metadata"])
+
         response = self._make_request(
             method="POST",
             endpoint="/api/servers/register",
-            data=registration.model_dump(exclude_none=True, by_alias=True)
+            data=data
         )
 
         logger.info(f"Service registered successfully: {registration.service_path}")
@@ -716,9 +1248,17 @@ class RegistryClient:
             endpoint="/api/servers"
         )
 
-        result = ServerListResponse(**response.json())
-        logger.info(f"Retrieved {len(result.servers)} services")
-        return result
+        response_data = response.json()
+        logger.debug(f"Raw API response: {json.dumps(response_data, indent=2, default=str)}")
+
+        try:
+            result = ServerListResponse(**response_data)
+            logger.info(f"Retrieved {len(result.servers)} services")
+            return result
+        except Exception as e:
+            logger.error(f"Failed to parse server list response: {e}")
+            logger.error(f"Raw response data: {json.dumps(response_data, indent=2, default=str)}")
+            raise
 
     def healthcheck(self) -> Dict[str, Any]:
         """
@@ -739,6 +1279,31 @@ class RegistryClient:
 
         result = response.json()
         logger.info(f"Health check completed: {result.get('status', 'unknown')}")
+        return result
+
+    def get_config(self) -> Dict[str, Any]:
+        """
+        Get registry configuration including deployment mode and features.
+
+        Returns:
+            Configuration response with deployment_mode, registry_mode,
+            nginx_updates_enabled, and features dict
+
+        Raises:
+            requests.HTTPError: If request fails
+        """
+        logger.info("Fetching registry configuration")
+
+        response = self._make_request(
+            method="GET",
+            endpoint="/api/config"
+        )
+
+        result = response.json()
+        logger.info(
+            f"Registry config: deployment_mode={result.get('deployment_mode')}, "
+            f"registry_mode={result.get('registry_mode')}"
+        )
         return result
 
     def add_server_to_groups(
@@ -809,7 +1374,7 @@ class RegistryClient:
         self,
         group_name: str,
         description: Optional[str] = None,
-        create_in_keycloak: bool = False
+        create_in_idp: bool = False
     ) -> Dict[str, Any]:
         """
         Create a new user group.
@@ -817,7 +1382,7 @@ class RegistryClient:
         Args:
             group_name: Name of group
             description: Group description
-            create_in_keycloak: Whether to create in Keycloak
+            create_in_idp: Whether to create in IdP (Keycloak/Entra)
 
         Returns:
             Response data
@@ -830,8 +1395,8 @@ class RegistryClient:
         data = {"group_name": group_name}
         if description:
             data["description"] = description
-        if create_in_keycloak:
-            data["create_in_keycloak"] = True
+        if create_in_idp:
+            data["create_in_idp"] = True
 
         response = self._make_request(
             method="POST",
@@ -845,7 +1410,7 @@ class RegistryClient:
     def delete_group(
         self,
         group_name: str,
-        delete_from_keycloak: bool = False,
+        delete_from_idp: bool = False,
         force: bool = False
     ) -> Dict[str, Any]:
         """
@@ -853,7 +1418,7 @@ class RegistryClient:
 
         Args:
             group_name: Name of group
-            delete_from_keycloak: Whether to delete from Keycloak
+            delete_from_idp: Whether to delete from IdP (Keycloak/Entra)
             force: Force deletion of system groups
 
         Returns:
@@ -865,8 +1430,8 @@ class RegistryClient:
         logger.info(f"Deleting group: {group_name}")
 
         data = {"group_name": group_name}
-        if delete_from_keycloak:
-            data["delete_from_keycloak"] = True
+        if delete_from_idp:
+            data["delete_from_idp"] = True
         if force:
             data["force"] = True
 
@@ -879,11 +1444,51 @@ class RegistryClient:
         logger.info(f"Group deleted successfully: {group_name}")
         return response.json()
 
+
+    def import_group(
+        self,
+        group_definition: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """
+        Import a complete group definition.
+
+        Args:
+            group_definition: Complete group definition including:
+                - scope_name (required): Name of the scope/group
+                - scope_type (optional): Type of scope (default: "server_scope")
+                - description (optional): Description of the group
+                - server_access (optional): List of server access definitions
+                - group_mappings (optional): List of group mappings
+                - ui_permissions (optional): Dictionary of UI permissions
+                - create_in_idp (optional): Whether to create in IdP (default: true)
+
+        Returns:
+            Response data
+
+        Raises:
+            requests.HTTPError: If import fails
+        """
+        scope_name = group_definition.get("scope_name")
+        if not scope_name:
+            raise ValueError("scope_name is required in group_definition")
+
+        logger.info(f"Importing group definition: {scope_name}")
+
+        response = self._make_request(
+            method="POST",
+            endpoint="/api/servers/groups/import",
+            data=group_definition
+        )
+
+        logger.info(f"Group imported successfully: {scope_name}")
+        return response.json()
+
+
     def list_groups(
         self,
         include_keycloak: bool = True,
         include_scopes: bool = True
-    ) -> GroupListResponse:
+    ) -> GroupSyncStatusResponse:
         """
         List all user groups.
 
@@ -892,7 +1497,7 @@ class RegistryClient:
             include_scopes: Include scope information
 
         Returns:
-            Group list response
+            Group list response with sync status
 
         Raises:
             requests.HTTPError: If list operation fails
@@ -910,9 +1515,34 @@ class RegistryClient:
             params=params
         )
 
-        result = GroupListResponse(**response.json())
-        logger.info(f"Retrieved {len(result.groups)} groups")
+        result = GroupSyncStatusResponse(**response.json())
+        total_groups = len(result.scopes_groups) + len(result.keycloak_groups)
+        logger.info(f"Retrieved {total_groups} groups ({len(result.keycloak_groups)} from Keycloak, {len(result.scopes_groups)} from scopes)")
         return result
+
+
+    def get_group(self, group_name: str) -> Dict[str, Any]:
+        """
+        Get full details of a specific group.
+
+        Args:
+            group_name: Name of the group
+
+        Returns:
+            Complete group definition with server_access, group_mappings, and ui_permissions
+
+        Raises:
+            requests.HTTPError: If get operation fails (404 if group not found)
+        """
+        logger.info(f"Getting group details: {group_name}")
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/servers/groups/{group_name}"
+        )
+
+        logger.info(f"Retrieved group details for {group_name}")
+        return response.json()
 
     # Agent Management Methods
 
@@ -1169,6 +1799,359 @@ class RegistryClient:
         logger.info(f"Discovered {len(result.agents)} agents via semantic search")
         return result
 
+
+    def semantic_search_servers(
+        self,
+        query: str,
+        max_results: int = 10
+    ) -> ServerSemanticSearchResponse:
+        """
+        Search for servers using semantic search (vector search).
+
+        Args:
+            query: Natural language query (e.g., "time and date services")
+            max_results: Maximum number of results (default: 10, max: 100)
+
+        Returns:
+            Server semantic search response
+
+        Raises:
+            requests.HTTPError: If search fails (400 for bad request, 500 for search error)
+        """
+        logger.info(f"Searching servers semantically: {query}")
+
+        request_data = {
+            "query": query,
+            "entity_types": ["mcp_server"],
+            "max_results": max_results
+        }
+
+        response = self._make_request(
+            method="POST",
+            endpoint="/api/search/semantic",
+            data=request_data
+        )
+
+        result = ServerSemanticSearchResponse(**response.json())
+        logger.info(f"Found {len(result.servers)} servers via semantic search")
+        return result
+
+
+    def semantic_search(
+        self,
+        query: str,
+        entity_types: Optional[List[str]] = None,
+        max_results: int = 10
+    ) -> SemanticSearchResponse:
+        """
+        Comprehensive semantic search across all entity types.
+
+        Args:
+            query: Natural language query (e.g., "coding assistants")
+            entity_types: Optional list of entity types to search.
+                         Valid values: "mcp_server", "tool", "a2a_agent", "skill", "virtual_server"
+                         If None, searches all entity types.
+            max_results: Maximum number of results per entity type (default: 10, max: 50)
+
+        Returns:
+            SemanticSearchResponse with servers, tools, agents, skills, and virtual_servers
+
+        Raises:
+            requests.HTTPError: If search fails (400 for bad request, 500 for search error)
+        """
+        logger.info(f"Semantic search: {query} (entity_types={entity_types})")
+
+        request_data: Dict[str, Any] = {
+            "query": query,
+            "max_results": max_results
+        }
+        if entity_types:
+            request_data["entity_types"] = entity_types
+
+        response = self._make_request(
+            method="POST",
+            endpoint="/api/search/semantic",
+            data=request_data
+        )
+
+        result = SemanticSearchResponse(**response.json())
+        logger.info(
+            f"Found: {len(result.servers)} servers, {len(result.tools)} tools, "
+            f"{len(result.agents)} agents, {len(result.skills)} skills, "
+            f"{len(result.virtual_servers)} virtual servers"
+        )
+        return result
+
+
+    def rate_agent(
+        self,
+        path: str,
+        rating: int
+    ) -> RatingResponse:
+        """
+        Submit a rating for an agent (1-5 stars).
+
+        Each user can only have one active rating. If user has already rated,
+        this updates their existing rating. System maintains a rotating buffer
+        of the last 100 ratings.
+
+        Args:
+            path: Agent path (e.g., /code-reviewer)
+            rating: Rating value (1-5 stars)
+
+        Returns:
+            Rating response with success message and updated average rating
+
+        Raises:
+            requests.HTTPError: If rating fails (400 for invalid rating, 403 for unauthorized, 404 for not found)
+        """
+        logger.info(f"Rating agent '{path}' with {rating} stars")
+
+        request_data = RatingRequest(rating=rating)
+
+        response = self._make_request(
+            method="POST",
+            endpoint=f"/api/agents{path}/rate",
+            data=request_data.model_dump()
+        )
+
+        result = RatingResponse(**response.json())
+        logger.info(f"Agent '{path}' rated successfully. New average: {result.average_rating:.2f}")
+        return result
+
+
+    def get_agent_rating(
+        self,
+        path: str
+    ) -> RatingInfoResponse:
+        """
+        Get rating information for an agent.
+
+        Returns average rating and up to 100 most recent individual ratings
+        (maintained as rotating buffer).
+
+        Args:
+            path: Agent path (e.g., /code-reviewer)
+
+        Returns:
+            Rating information with average and individual ratings
+
+        Raises:
+            requests.HTTPError: If retrieval fails (403 for unauthorized, 404 for not found)
+        """
+        logger.info(f"Getting ratings for agent: {path}")
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/agents{path}/rating"
+        )
+
+        result = RatingInfoResponse(**response.json())
+        logger.info(f"Retrieved ratings for '{path}': {result.num_stars:.2f} stars ({len(result.rating_details)} ratings)")
+        return result
+
+
+    def rescan_agent(
+        self,
+        path: str
+    ) -> AgentRescanResponse:
+        """
+        Trigger a manual security scan for an agent.
+
+        Initiates a new security scan for the specified agent and returns
+        the results. This endpoint is useful for re-scanning agents after
+        updates or for on-demand security assessments.
+
+        Args:
+            path: Agent path (e.g., /code-reviewer)
+
+        Returns:
+            Newly generated security scan results
+
+        Raises:
+            requests.HTTPError: If scan fails (403 for unauthorized, 404 for not found)
+        """
+        logger.info(f"Triggering security scan for agent: {path}")
+
+        response = self._make_request(
+            method="POST",
+            endpoint=f"/api/agents{path}/rescan"
+        )
+
+        result = AgentRescanResponse(**response.json())
+        logger.info(
+            f"Security scan completed for '{path}': "
+            f"Safe={result.is_safe}, Critical={result.critical_issues}, "
+            f"High={result.high_severity}, Medium={result.medium_severity}, "
+            f"Low={result.low_severity}"
+        )
+        return result
+
+
+    def get_agent_security_scan(
+        self,
+        path: str
+    ) -> AgentSecurityScanResponse:
+        """
+        Get security scan results for an agent.
+
+        Returns the latest security scan results including threat analysis,
+        severity levels, and detailed findings from YARA, specification
+        validation, and heuristic analyzers.
+
+        Args:
+            path: Agent path (e.g., /code-reviewer)
+
+        Returns:
+            Security scan results with analysis_results and scan_results
+
+        Raises:
+            requests.HTTPError: If retrieval fails (403 for unauthorized, 404 for not found)
+        """
+        logger.info(f"Getting security scan results for agent: {path}")
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/agents{path}/security-scan"
+        )
+
+        result = AgentSecurityScanResponse(**response.json())
+        logger.info(f"Retrieved security scan results for '{path}'")
+        return result
+
+    def rate_server(
+        self,
+        path: str,
+        rating: int
+    ) -> RatingResponse:
+        """
+        Submit a rating for a server (1-5 stars).
+
+        Each user can only have one active rating. If user has already rated,
+        this updates their existing rating. System maintains a rotating buffer
+        of the last 100 ratings.
+
+        Args:
+            path: Server path (e.g., /cloudflare-docs)
+            rating: Rating value (1-5 stars)
+
+        Returns:
+            Rating response with success message and updated average rating
+
+        Raises:
+            requests.HTTPError: If rating fails (400 for invalid rating, 403 for unauthorized, 404 for not found)
+        """
+        logger.info(f"Rating server '{path}' with {rating} stars")
+
+        request_data = RatingRequest(rating=rating)
+
+        response = self._make_request(
+            method="POST",
+            endpoint=f"/api/servers{path}/rate",
+            data=request_data.model_dump()
+        )
+
+        result = RatingResponse(**response.json())
+        logger.info(f"Server '{path}' rated successfully. New average: {result.average_rating:.2f}")
+        return result
+
+    def get_server_rating(
+        self,
+        path: str
+    ) -> RatingInfoResponse:
+        """
+        Get rating information for a server.
+
+        Returns average rating and up to 100 most recent individual ratings
+        (maintained as rotating buffer).
+
+        Args:
+            path: Server path (e.g., /cloudflare-docs)
+
+        Returns:
+            Rating information with average and individual ratings
+
+        Raises:
+            requests.HTTPError: If retrieval fails (403 for unauthorized, 404 for not found)
+        """
+        logger.info(f"Getting ratings for server: {path}")
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/servers{path}/rating"
+        )
+
+        result = RatingInfoResponse(**response.json())
+        logger.info(f"Retrieved ratings for '{path}': {result.num_stars:.2f} stars ({len(result.rating_details)} ratings)")
+        return result
+
+
+    def get_security_scan(
+        self,
+        path: str
+    ) -> SecurityScanResult:
+        """
+        Get security scan results for a server.
+
+        Returns the latest security scan results including threat analysis,
+        severity levels, and detailed findings for each tool.
+
+        Args:
+            path: Server path (e.g., /cloudflare-docs)
+
+        Returns:
+            Security scan results with analysis_results and tool_results
+
+        Raises:
+            requests.HTTPError: If retrieval fails (403 for unauthorized, 404 for not found)
+        """
+        logger.info(f"Getting security scan results for server: {path}")
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/servers{path}/security-scan"
+        )
+
+        result = SecurityScanResult(**response.json())
+        logger.info(f"Retrieved security scan results for '{path}'")
+        return result
+
+
+    def rescan_server(
+        self,
+        path: str
+    ) -> RescanResponse:
+        """
+        Trigger a manual security scan for a server.
+
+        Initiates a new security scan for the specified server and returns
+        the results. This operation is admin-only.
+
+        Args:
+            path: Server path (e.g., /cloudflare-docs)
+
+        Returns:
+            Newly generated security scan results
+
+        Raises:
+            requests.HTTPError: If scan fails (403 for non-admin, 404 for not found, 500 for scan error)
+        """
+        logger.info(f"Triggering security scan for server: {path}")
+
+        response = self._make_request(
+            method="POST",
+            endpoint=f"/api/servers{path}/rescan"
+        )
+
+        result = RescanResponse(**response.json())
+        safety_status = "SAFE" if result.is_safe else "UNSAFE"
+        logger.info(
+            f"Security scan completed for '{path}': {safety_status} "
+            f"(Critical: {result.critical_issues}, High: {result.high_severity}, "
+            f"Medium: {result.medium_severity}, Low: {result.low_severity})"
+        )
+        return result
+
     # Anthropic Registry API Methods (v0.1)
 
     def anthropic_list_servers(
@@ -1278,4 +2261,1565 @@ class RegistryClient:
 
         result = AnthropicServerResponse(**response.json())
         logger.info(f"Retrieved server details for {server_name} v{version}")
+        return result
+
+
+    # Local Server Version Management Methods
+
+
+    def remove_server_version(
+        self,
+        path: str,
+        version: str
+    ) -> dict:
+        """
+        Remove a version from a server.
+
+        Args:
+            path: Server path (e.g., "/context7")
+            version: Version to remove
+
+        Returns:
+            Response dict with status and message
+
+        Raises:
+            requests.HTTPError: If server not found or cannot remove default
+        """
+        logger.info(f"Removing version {version} from server {path}")
+
+        encoded_path = quote(path.lstrip('/'), safe='')
+        encoded_version = quote(version, safe='')
+
+        response = self._make_request(
+            method="DELETE",
+            endpoint=f"/api/servers/{encoded_path}/versions/{encoded_version}"
+        )
+
+        return response.json()
+
+
+    def set_default_version(
+        self,
+        path: str,
+        version: str
+    ) -> dict:
+        """
+        Set the default (latest) version for a server.
+
+        Args:
+            path: Server path (e.g., "/context7")
+            version: Version to set as default
+
+        Returns:
+            Response dict with status and message
+
+        Raises:
+            requests.HTTPError: If server or version not found
+        """
+        logger.info(f"Setting default version to {version} for server {path}")
+
+        encoded_path = quote(path.lstrip('/'), safe='')
+
+        response = self._make_request(
+            method="PUT",
+            endpoint=f"/api/servers/{encoded_path}/versions/default",
+            data={"version": version}
+        )
+
+        return response.json()
+
+
+    def get_server_versions(
+        self,
+        path: str
+    ) -> dict:
+        """
+        Get all versions for a server.
+
+        Args:
+            path: Server path (e.g., "/context7")
+
+        Returns:
+            Dict with path, default_version, and versions list
+
+        Raises:
+            requests.HTTPError: If server not found
+        """
+        logger.info(f"Getting versions for server {path}")
+
+        encoded_path = quote(path.lstrip('/'), safe='')
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/servers/{encoded_path}/versions"
+        )
+
+        return response.json()
+
+
+    # Management API Methods (IAM/User Management)
+
+
+    def list_users(
+        self,
+        search: Optional[str] = None,
+        limit: int = 500
+    ) -> UserListResponse:
+        """
+        List Keycloak users (admin only).
+
+        Args:
+            search: Optional search string to filter users
+            limit: Maximum number of results (default: 500)
+
+        Returns:
+            UserListResponse with list of users
+
+        Raises:
+            requests.HTTPError: If not authorized (403) or request fails
+        """
+        logger.info("Listing Keycloak users")
+
+        params = {}
+        if search:
+            params["search"] = search
+        if limit != 500:
+            params["limit"] = limit
+
+        response = self._make_request(
+            method="GET",
+            endpoint="/api/management/iam/users",
+            params=params
+        )
+
+        try:
+            response_data = response.json()
+            logger.debug(f"Raw API response: {json.dumps(response_data, indent=2, default=str)}")
+        except json.JSONDecodeError as e:
+            logger.error(f"Failed to decode JSON response: {e}")
+            logger.error(f"Raw response text: {response.text}")
+            logger.error(f"Response status code: {response.status_code}")
+            logger.error(f"Response headers: {dict(response.headers)}")
+            raise
+
+        try:
+            result = UserListResponse(**response_data)
+            logger.info(f"Retrieved {result.total} users")
+            return result
+        except Exception as e:
+            logger.error(f"Failed to parse user list response: {e}")
+            logger.error(f"Raw response data: {json.dumps(response_data, indent=2, default=str)}")
+            raise
+
+
+    def create_m2m_account(
+        self,
+        name: str,
+        groups: List[str],
+        description: Optional[str] = None
+    ) -> M2MAccountResponse:
+        """
+        Create a machine-to-machine service account.
+
+        Args:
+            name: Service account name/client ID
+            groups: List of group names for access control
+            description: Optional account description
+
+        Returns:
+            M2MAccountResponse with client credentials
+
+        Raises:
+            requests.HTTPError: If not authorized (403), already exists (400), or request fails
+        """
+        logger.info(f"Creating M2M service account: {name}")
+
+        data = {
+            "name": name,
+            "groups": groups
+        }
+        if description:
+            data["description"] = description
+
+        response = self._make_request(
+            method="POST",
+            endpoint="/api/management/iam/users/m2m",
+            data=data
+        )
+
+        result = M2MAccountResponse(**response.json())
+        logger.info(f"M2M account created successfully: {name}")
+        return result
+
+
+    def create_human_user(
+        self,
+        username: str,
+        email: str,
+        first_name: str,
+        last_name: str,
+        groups: List[str],
+        password: Optional[str] = None
+    ) -> UserSummary:
+        """
+        Create a human user account in Keycloak.
+
+        Args:
+            username: Username
+            email: Email address
+            first_name: First name
+            last_name: Last name
+            groups: List of group names
+            password: Optional initial password
+
+        Returns:
+            UserSummary with created user details
+
+        Raises:
+            requests.HTTPError: If not authorized (403), already exists (400), or request fails
+        """
+        logger.info(f"Creating human user: {username}")
+
+        data = {
+            "username": username,
+            "email": email,
+            "firstname": first_name,
+            "lastname": last_name,
+            "groups": groups
+        }
+        if password:
+            data["password"] = password
+
+        response = self._make_request(
+            method="POST",
+            endpoint="/api/management/iam/users/human",
+            data=data
+        )
+
+        result = UserSummary(**response.json())
+        logger.info(f"User created successfully: {username}")
+        return result
+
+
+    def delete_user(
+        self,
+        username: str
+    ) -> UserDeleteResponse:
+        """
+        Delete a user by username.
+
+        Args:
+            username: Username to delete
+
+        Returns:
+            UserDeleteResponse confirming deletion
+
+        Raises:
+            requests.HTTPError: If not authorized (403), not found (400/404), or request fails
+        """
+        logger.info(f"Deleting user: {username}")
+
+        response = self._make_request(
+            method="DELETE",
+            endpoint=f"/api/management/iam/users/{username}"
+        )
+
+        result = UserDeleteResponse(**response.json())
+        logger.info(f"User deleted successfully: {username}")
+        return result
+
+
+    def list_keycloak_iam_groups(self) -> GroupListResponse:
+        """
+        List Keycloak IAM groups (admin only).
+
+        This is different from list_groups() which returns groups with server associations.
+        This method returns raw Keycloak group data without scopes.
+
+        Returns:
+            GroupListResponse with list of groups
+
+        Raises:
+            requests.HTTPError: If not authorized (403) or request fails
+        """
+        logger.info("Listing Keycloak IAM groups")
+
+        response = self._make_request(
+            method="GET",
+            endpoint="/api/management/iam/groups"
+        )
+
+        result = GroupListResponse(**response.json())
+        logger.info(f"Retrieved {result.total} Keycloak groups")
+        return result
+
+
+    def create_keycloak_group(
+        self,
+        name: str,
+        description: Optional[str] = None
+    ) -> GroupSummary:
+        """
+        Create a new Keycloak group (admin only).
+
+        Args:
+            name: Group name
+            description: Optional group description
+
+        Returns:
+            GroupSummary with created group details
+
+        Raises:
+            requests.HTTPError: If not authorized (403), already exists (400), or request fails
+        """
+        logger.info(f"Creating Keycloak group: {name}")
+
+        data = {
+            "name": name
+        }
+        if description:
+            data["description"] = description
+
+        response = self._make_request(
+            method="POST",
+            endpoint="/api/management/iam/groups",
+            data=data
+        )
+
+        result = GroupSummary(**response.json())
+        logger.info(f"Group created successfully: {name}")
+        return result
+
+
+    def delete_keycloak_group(
+        self,
+        name: str
+    ) -> GroupDeleteResponse:
+        """
+        Delete a Keycloak group by name (admin only).
+
+        Args:
+            name: Group name to delete
+
+        Returns:
+            GroupDeleteResponse confirming deletion
+
+        Raises:
+            requests.HTTPError: If not authorized (403), not found (404), or request fails
+        """
+        logger.info(f"Deleting Keycloak group: {name}")
+
+        response = self._make_request(
+            method="DELETE",
+            endpoint=f"/api/management/iam/groups/{name}"
+        )
+
+        result = GroupDeleteResponse(**response.json())
+        logger.info(f"Group deleted successfully: {name}")
+        return result
+
+
+    def get_federation_config(
+        self,
+        config_id: str = "default"
+    ) -> Dict[str, Any]:
+        """
+        Get federation configuration by ID.
+
+        Args:
+            config_id: Configuration ID (default: "default")
+
+        Returns:
+            Federation configuration dictionary
+
+        Raises:
+            requests.HTTPError: If not found (404) or request fails
+        """
+        logger.info(f"Getting federation config: {config_id}")
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/federation/config",
+            params={"config_id": config_id}
+        )
+
+        result = response.json()
+        logger.info(f"Retrieved federation config: {config_id}")
+        return result
+
+
+    def save_federation_config(
+        self,
+        config: Dict[str, Any],
+        config_id: str = "default"
+    ) -> Dict[str, Any]:
+        """
+        Create or update federation configuration.
+
+        Args:
+            config: Federation configuration dictionary
+            config_id: Configuration ID (default: "default")
+
+        Returns:
+            Saved configuration response
+
+        Raises:
+            requests.HTTPError: If validation fails (422) or request fails
+        """
+        logger.info(f"Saving federation config: {config_id}")
+
+        response = self._make_request(
+            method="POST",
+            endpoint="/api/federation/config",
+            params={"config_id": config_id},
+            data=config
+        )
+
+        result = response.json()
+        logger.info(f"Federation config saved successfully: {config_id}")
+        return result
+
+
+    def delete_federation_config(
+        self,
+        config_id: str = "default"
+    ) -> Dict[str, str]:
+        """
+        Delete federation configuration.
+
+        Args:
+            config_id: Configuration ID to delete
+
+        Returns:
+            Deletion confirmation message
+
+        Raises:
+            requests.HTTPError: If not found (404) or request fails
+        """
+        logger.info(f"Deleting federation config: {config_id}")
+
+        response = self._make_request(
+            method="DELETE",
+            endpoint=f"/api/federation/config/{config_id}"
+        )
+
+        result = response.json()
+        logger.info(f"Federation config deleted successfully: {config_id}")
+        return result
+
+
+    def list_federation_configs(self) -> Dict[str, Any]:
+        """
+        List all federation configurations.
+
+        Returns:
+            Dictionary with configs list and total count
+
+        Raises:
+            requests.HTTPError: If request fails
+        """
+        logger.info("Listing federation configs")
+
+        response = self._make_request(
+            method="GET",
+            endpoint="/api/federation/configs"
+        )
+
+        result = response.json()
+        logger.info(f"Retrieved {result.get('total', 0)} federation configs")
+        return result
+
+
+    def add_anthropic_server(
+        self,
+        server_name: str,
+        config_id: str = "default"
+    ) -> Dict[str, Any]:
+        """
+        Add Anthropic server to federation configuration.
+
+        Args:
+            server_name: Server name (e.g., "io.github.jgador/websharp")
+            config_id: Configuration ID (default: "default")
+
+        Returns:
+            Updated configuration
+
+        Raises:
+            requests.HTTPError: If config not found (404), already exists (400), or request fails
+        """
+        logger.info(f"Adding Anthropic server '{server_name}' to config: {config_id}")
+
+        response = self._make_request(
+            method="POST",
+            endpoint=f"/api/federation/config/{config_id}/anthropic/servers",
+            params={"server_name": server_name}
+        )
+
+        result = response.json()
+        logger.info(f"Anthropic server added successfully: {server_name}")
+        return result
+
+
+    def remove_anthropic_server(
+        self,
+        server_name: str,
+        config_id: str = "default"
+    ) -> Dict[str, Any]:
+        """
+        Remove Anthropic server from federation configuration.
+
+        Args:
+            server_name: Server name to remove
+            config_id: Configuration ID (default: "default")
+
+        Returns:
+            Updated configuration
+
+        Raises:
+            requests.HTTPError: If config or server not found (404) or request fails
+        """
+        logger.info(f"Removing Anthropic server '{server_name}' from config: {config_id}")
+
+        response = self._make_request(
+            method="DELETE",
+            endpoint=f"/api/federation/config/{config_id}/anthropic/servers/{server_name}"
+        )
+
+        result = response.json()
+        logger.info(f"Anthropic server removed successfully: {server_name}")
+        return result
+
+
+    def add_asor_agent(
+        self,
+        agent_id: str,
+        config_id: str = "default"
+    ) -> Dict[str, Any]:
+        """
+        Add ASOR agent to federation configuration.
+
+        Args:
+            agent_id: Agent ID (e.g., "aws_assistant")
+            config_id: Configuration ID (default: "default")
+
+        Returns:
+            Updated configuration
+
+        Raises:
+            requests.HTTPError: If config not found (404), already exists (400), or request fails
+        """
+        logger.info(f"Adding ASOR agent '{agent_id}' to config: {config_id}")
+
+        response = self._make_request(
+            method="POST",
+            endpoint=f"/api/federation/config/{config_id}/asor/agents",
+            params={"agent_id": agent_id}
+        )
+
+        result = response.json()
+        logger.info(f"ASOR agent added successfully: {agent_id}")
+        return result
+
+
+    def remove_asor_agent(
+        self,
+        agent_id: str,
+        config_id: str = "default"
+    ) -> Dict[str, Any]:
+        """
+        Remove ASOR agent from federation configuration.
+
+        Args:
+            agent_id: Agent ID to remove
+            config_id: Configuration ID (default: "default")
+
+        Returns:
+            Updated configuration
+
+        Raises:
+            requests.HTTPError: If config or agent not found (404) or request fails
+        """
+        logger.info(f"Removing ASOR agent '{agent_id}' from config: {config_id}")
+
+        response = self._make_request(
+            method="DELETE",
+            endpoint=f"/api/federation/config/{config_id}/asor/agents/{agent_id}"
+        )
+
+        result = response.json()
+        logger.info(f"ASOR agent removed successfully: {agent_id}")
+        return result
+
+
+    def sync_federation(
+        self,
+        config_id: str = "default",
+        source: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Trigger manual federation sync to import servers/agents.
+
+        Args:
+            config_id: Configuration ID (default: "default")
+            source: Optional source filter ("anthropic" or "asor"). None syncs all enabled sources.
+
+        Returns:
+            Sync results with counts of synced items
+
+        Raises:
+            requests.HTTPError: If config not found (404) or request fails
+        """
+        logger.info(f"Triggering federation sync for config: {config_id}")
+
+        params = {}
+        if source:
+            params["source"] = source
+
+        response = self._make_request(
+            method="POST",
+            endpoint=f"/api/federation/sync",
+            params={"config_id": config_id, **params}
+        )
+
+        result = response.json()
+        logger.info(f"Federation sync completed: {result.get('total_synced', 0)} items synced")
+        return result
+
+
+    # ==========================================
+    # Peer Federation Management Methods
+    # ==========================================
+
+    def list_peers(
+        self,
+        enabled: Optional[bool] = None
+    ) -> Dict[str, Any]:
+        """
+        List all configured peer registries.
+
+        Args:
+            enabled: Optional filter by enabled status
+
+        Returns:
+            Dictionary with peers list
+
+        Raises:
+            requests.HTTPError: If request fails
+        """
+        logger.info("Listing peer registries")
+
+        params = {}
+        if enabled is not None:
+            params["enabled"] = str(enabled).lower()
+
+        response = self._make_request(
+            method="GET",
+            endpoint="/api/peers",
+            params=params if params else None
+        )
+
+        result = response.json()
+        logger.info(f"Retrieved {len(result) if isinstance(result, list) else 0} peers")
+        return result
+
+
+    def add_peer(
+        self,
+        config: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """
+        Add a new peer registry.
+
+        Args:
+            config: Peer configuration dictionary with peer_id, name, endpoint, etc.
+
+        Returns:
+            Created peer configuration
+
+        Raises:
+            requests.HTTPError: If peer already exists (409) or request fails
+        """
+        peer_id = config.get("peer_id", "unknown")
+        logger.info(f"Adding peer registry: {peer_id}")
+
+        response = self._make_request(
+            method="POST",
+            endpoint="/api/peers",
+            data=config
+        )
+
+        result = response.json()
+        logger.info(f"Peer registry added successfully: {peer_id}")
+        return result
+
+
+    def get_peer(
+        self,
+        peer_id: str
+    ) -> Dict[str, Any]:
+        """
+        Get details of a specific peer registry.
+
+        Args:
+            peer_id: Peer registry identifier
+
+        Returns:
+            Peer configuration details
+
+        Raises:
+            requests.HTTPError: If peer not found (404) or request fails
+        """
+        logger.info(f"Getting peer registry: {peer_id}")
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/peers/{peer_id}"
+        )
+
+        result = response.json()
+        logger.info(f"Retrieved peer registry: {peer_id}")
+        return result
+
+
+    def update_peer(
+        self,
+        peer_id: str,
+        config: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """
+        Update an existing peer registry configuration.
+
+        Args:
+            peer_id: Peer registry identifier
+            config: Updated peer configuration
+
+        Returns:
+            Updated peer configuration
+
+        Raises:
+            requests.HTTPError: If peer not found (404) or request fails
+        """
+        logger.info(f"Updating peer registry: {peer_id}")
+
+        response = self._make_request(
+            method="PUT",
+            endpoint=f"/api/peers/{peer_id}",
+            data=config
+        )
+
+        result = response.json()
+        logger.info(f"Peer registry updated successfully: {peer_id}")
+        return result
+
+
+    def remove_peer(
+        self,
+        peer_id: str
+    ) -> Dict[str, Any]:
+        """
+        Remove a peer registry.
+
+        Args:
+            peer_id: Peer registry identifier
+
+        Returns:
+            Deletion confirmation
+
+        Raises:
+            requests.HTTPError: If peer not found (404) or request fails
+        """
+        logger.info(f"Removing peer registry: {peer_id}")
+
+        response = self._make_request(
+            method="DELETE",
+            endpoint=f"/api/peers/{peer_id}"
+        )
+
+        # Handle 204 No Content response
+        if response.status_code == 204:
+            logger.info(f"Peer registry removed successfully: {peer_id}")
+            return {"status": "deleted", "peer_id": peer_id}
+
+        result = response.json()
+        logger.info(f"Peer registry removed successfully: {peer_id}")
+        return result
+
+
+    def sync_peer(
+        self,
+        peer_id: str
+    ) -> Dict[str, Any]:
+        """
+        Trigger sync from a specific peer registry.
+
+        Args:
+            peer_id: Peer registry identifier
+
+        Returns:
+            Sync result with statistics
+
+        Raises:
+            requests.HTTPError: If peer not found (404) or request fails
+        """
+        logger.info(f"Syncing from peer registry: {peer_id}")
+
+        response = self._make_request(
+            method="POST",
+            endpoint=f"/api/peers/{peer_id}/sync"
+        )
+
+        result = response.json()
+        logger.info(f"Peer sync completed: {peer_id}")
+        return result
+
+
+    def sync_all_peers(self) -> Dict[str, Any]:
+        """
+        Trigger sync from all enabled peer registries.
+
+        Returns:
+            Sync results for all peers
+
+        Raises:
+            requests.HTTPError: If request fails
+        """
+        logger.info("Syncing from all peer registries")
+
+        response = self._make_request(
+            method="POST",
+            endpoint="/api/peers/sync"
+        )
+
+        result = response.json()
+        logger.info("All peer sync completed")
+        return result
+
+
+    def get_peer_status(
+        self,
+        peer_id: str
+    ) -> Dict[str, Any]:
+        """
+        Get sync status for a specific peer registry.
+
+        Args:
+            peer_id: Peer registry identifier
+
+        Returns:
+            Sync status with history
+
+        Raises:
+            requests.HTTPError: If peer not found (404) or request fails
+        """
+        logger.info(f"Getting sync status for peer: {peer_id}")
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/peers/{peer_id}/status"
+        )
+
+        result = response.json()
+        logger.info(f"Retrieved sync status for peer: {peer_id}")
+        return result
+
+
+    def enable_peer(
+        self,
+        peer_id: str
+    ) -> Dict[str, Any]:
+        """
+        Enable a peer registry.
+
+        Args:
+            peer_id: Peer registry identifier
+
+        Returns:
+            Updated peer configuration
+
+        Raises:
+            requests.HTTPError: If peer not found (404) or request fails
+        """
+        logger.info(f"Enabling peer registry: {peer_id}")
+
+        response = self._make_request(
+            method="POST",
+            endpoint=f"/api/peers/{peer_id}/enable"
+        )
+
+        result = response.json()
+        logger.info(f"Peer registry enabled: {peer_id}")
+        return result
+
+
+    def disable_peer(
+        self,
+        peer_id: str
+    ) -> Dict[str, Any]:
+        """
+        Disable a peer registry.
+
+        Args:
+            peer_id: Peer registry identifier
+
+        Returns:
+            Updated peer configuration
+
+        Raises:
+            requests.HTTPError: If peer not found (404) or request fails
+        """
+        logger.info(f"Disabling peer registry: {peer_id}")
+
+        response = self._make_request(
+            method="POST",
+            endpoint=f"/api/peers/{peer_id}/disable"
+        )
+
+        result = response.json()
+        logger.info(f"Peer registry disabled: {peer_id}")
+        return result
+
+
+    def get_peer_connections(self) -> Dict[str, Any]:
+        """
+        Get all federation connections across all peers.
+
+        Returns:
+            Dictionary with connection details
+
+        Raises:
+            requests.HTTPError: If request fails
+        """
+        logger.info("Getting all peer connections")
+
+        response = self._make_request(
+            method="GET",
+            endpoint="/api/peers/connections/all"
+        )
+
+        result = response.json()
+        logger.info("Retrieved peer connections")
+        return result
+
+
+    def get_shared_resources(self) -> Dict[str, Any]:
+        """
+        Get resource sharing summary across all peers.
+
+        Returns:
+            Dictionary with shared resource details
+
+        Raises:
+            requests.HTTPError: If request fails
+        """
+        logger.info("Getting shared resources summary")
+
+        response = self._make_request(
+            method="GET",
+            endpoint="/api/peers/shared-resources"
+        )
+
+        result = response.json()
+        logger.info("Retrieved shared resources summary")
+        return result
+
+    # ==========================================
+    # Agent Skills Management Methods
+    # ==========================================
+
+    def register_skill(
+        self,
+        request: SkillRegistrationRequest
+    ) -> SkillCard:
+        """
+        Register a new Agent Skill.
+
+        Args:
+            request: Skill registration request
+
+        Returns:
+            SkillCard with registered skill details
+
+        Raises:
+            requests.HTTPError: If skill already exists (409) or validation fails (400/422)
+        """
+        logger.info(f"Registering skill: {request.name}")
+
+        response = self._make_request(
+            method="POST",
+            endpoint="/api/skills",
+            data=request.model_dump(exclude_none=True)
+        )
+
+        result = response.json()
+        logger.info(f"Skill registered successfully: {result.get('name')} at {result.get('path')}")
+        return SkillCard(**result)
+
+    def list_skills(
+        self,
+        include_disabled: bool = False,
+        tag: Optional[str] = None
+    ) -> SkillListResponse:
+        """
+        List all Agent Skills.
+
+        Args:
+            include_disabled: Include disabled skills
+            tag: Filter by tag
+
+        Returns:
+            SkillListResponse with list of skills
+
+        Raises:
+            requests.HTTPError: If request fails
+        """
+        logger.info("Listing skills")
+
+        params = {}
+        if include_disabled:
+            params["include_disabled"] = "true"
+        if tag:
+            params["tag"] = tag
+
+        response = self._make_request(
+            method="GET",
+            endpoint="/api/skills",
+            params=params if params else None
+        )
+
+        result = response.json()
+        skills = [SkillCard(**s) for s in result.get("skills", [])]
+        logger.info(f"Retrieved {len(skills)} skills")
+        return SkillListResponse(skills=skills, total_count=result.get("total_count", len(skills)))
+
+    def get_skill(
+        self,
+        path: str
+    ) -> SkillCard:
+        """
+        Get details for a specific skill.
+
+        Args:
+            path: Skill path or name
+
+        Returns:
+            SkillCard with skill details
+
+        Raises:
+            requests.HTTPError: If skill not found (404)
+        """
+        # Normalize path - remove /skills/ prefix if present
+        api_path = path.replace("/skills/", "/") if path.startswith("/skills/") else f"/{path}"
+        logger.info(f"Getting skill: {api_path}")
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/skills{api_path}"
+        )
+
+        result = response.json()
+        logger.info(f"Retrieved skill: {result.get('name')}")
+        return SkillCard(**result)
+
+    def update_skill(
+        self,
+        path: str,
+        request: SkillRegistrationRequest
+    ) -> SkillCard:
+        """
+        Update an existing skill.
+
+        Args:
+            path: Skill path or name
+            request: Updated skill data
+
+        Returns:
+            Updated SkillCard
+
+        Raises:
+            requests.HTTPError: If skill not found (404) or validation fails
+        """
+        api_path = path.replace("/skills/", "/") if path.startswith("/skills/") else f"/{path}"
+        logger.info(f"Updating skill: {api_path}")
+
+        response = self._make_request(
+            method="PUT",
+            endpoint=f"/api/skills{api_path}",
+            data=request.model_dump(exclude_none=True)
+        )
+
+        result = response.json()
+        logger.info(f"Skill updated: {result.get('name')}")
+        return SkillCard(**result)
+
+    def delete_skill(
+        self,
+        path: str
+    ) -> bool:
+        """
+        Delete a skill.
+
+        Args:
+            path: Skill path or name
+
+        Returns:
+            True if deleted successfully
+
+        Raises:
+            requests.HTTPError: If skill not found (404) or permission denied (403)
+        """
+        api_path = path.replace("/skills/", "/") if path.startswith("/skills/") else f"/{path}"
+        logger.info(f"Deleting skill: {api_path}")
+
+        self._make_request(
+            method="DELETE",
+            endpoint=f"/api/skills{api_path}"
+        )
+
+        logger.info(f"Skill deleted: {api_path}")
+        return True
+
+    def toggle_skill(
+        self,
+        path: str,
+        enabled: bool
+    ) -> SkillToggleResponse:
+        """
+        Toggle skill enabled/disabled state.
+
+        Args:
+            path: Skill path or name
+            enabled: New enabled state
+
+        Returns:
+            SkillToggleResponse with new state
+
+        Raises:
+            requests.HTTPError: If skill not found (404)
+        """
+        api_path = path.replace("/skills/", "/") if path.startswith("/skills/") else f"/{path}"
+        logger.info(f"Toggling skill {api_path} to enabled={enabled}")
+
+        response = self._make_request(
+            method="POST",
+            endpoint=f"/api/skills{api_path}/toggle",
+            data={"enabled": enabled}
+        )
+
+        result = response.json()
+        logger.info(f"Skill toggled: {result.get('path')} -> enabled={result.get('is_enabled')}")
+        return SkillToggleResponse(**result)
+
+    def check_skill_health(
+        self,
+        path: str
+    ) -> SkillHealthResponse:
+        """
+        Check skill health (SKILL.md accessibility).
+
+        Args:
+            path: Skill path or name
+
+        Returns:
+            SkillHealthResponse with health status
+
+        Raises:
+            requests.HTTPError: If skill not found (404)
+        """
+        api_path = path.replace("/skills/", "/") if path.startswith("/skills/") else f"/{path}"
+        logger.info(f"Checking health for skill: {api_path}")
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/skills{api_path}/health"
+        )
+
+        result = response.json()
+        logger.info(f"Skill health: {result.get('path')} -> healthy={result.get('healthy')}")
+        return SkillHealthResponse(**result)
+
+    def get_skill_content(
+        self,
+        path: str
+    ) -> SkillContentResponse:
+        """
+        Get SKILL.md content for a skill.
+
+        Args:
+            path: Skill path or name
+
+        Returns:
+            SkillContentResponse with content
+
+        Raises:
+            requests.HTTPError: If skill not found (404) or content unavailable
+        """
+        api_path = path.replace("/skills/", "/") if path.startswith("/skills/") else f"/{path}"
+        logger.info(f"Getting content for skill: {api_path}")
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/skills{api_path}/content"
+        )
+
+        result = response.json()
+        content_len = len(result.get("content", ""))
+        logger.info(f"Retrieved skill content: {content_len} characters")
+        return SkillContentResponse(**result)
+
+    def search_skills(
+        self,
+        query: str,
+        tags: Optional[str] = None
+    ) -> SkillSearchResponse:
+        """
+        Search for skills by query.
+
+        Args:
+            query: Search query
+            tags: Optional comma-separated tags filter
+
+        Returns:
+            SkillSearchResponse with matching skills
+
+        Raises:
+            requests.HTTPError: If request fails
+        """
+        logger.info(f"Searching skills: query='{query}', tags={tags}")
+
+        params = {"q": query}
+        if tags:
+            params["tags"] = tags
+
+        response = self._make_request(
+            method="GET",
+            endpoint="/api/skills/search",
+            params=params
+        )
+
+        result = response.json()
+        logger.info(f"Found {result.get('total_count', 0)} skills matching '{query}'")
+        return SkillSearchResponse(**result)
+
+    def rate_skill(
+        self,
+        path: str,
+        rating: int
+    ) -> Dict[str, Any]:
+        """
+        Rate a skill (1-5 stars).
+
+        Args:
+            path: Skill path or name
+            rating: Rating value (1-5)
+
+        Returns:
+            Rating response with average rating
+
+        Raises:
+            requests.HTTPError: If skill not found (404) or invalid rating (400)
+        """
+        if not 1 <= rating <= 5:
+            raise ValueError("Rating must be between 1 and 5")
+
+        api_path = path.replace("/skills/", "/") if path.startswith("/skills/") else f"/{path}"
+        logger.info(f"Rating skill {api_path}: {rating} stars")
+
+        response = self._make_request(
+            method="POST",
+            endpoint=f"/api/skills{api_path}/rate",
+            data={"rating": rating}
+        )
+
+        result = response.json()
+        logger.info(f"Skill rated: avg={result.get('average_rating')}")
+        return result
+
+    def get_skill_rating(
+        self,
+        path: str
+    ) -> SkillRatingResponse:
+        """
+        Get rating information for a skill.
+
+        Args:
+            path: Skill path or name
+
+        Returns:
+            SkillRatingResponse with rating details
+
+        Raises:
+            requests.HTTPError: If skill not found (404)
+        """
+        api_path = path.replace("/skills/", "/") if path.startswith("/skills/") else f"/{path}"
+        logger.info(f"Getting rating for skill: {api_path}")
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/skills{api_path}/rating"
+        )
+
+        result = response.json()
+        logger.info(f"Skill rating: {result.get('num_stars')} stars")
+        return SkillRatingResponse(**result)
+
+    # =========================================================================
+    # Virtual MCP Server Operations
+    # =========================================================================
+
+    def create_virtual_server(
+        self,
+        request: VirtualServerCreateRequest
+    ) -> VirtualServerConfig:
+        """
+        Create a new virtual MCP server.
+
+        Args:
+            request: Virtual server creation request with tool mappings
+
+        Returns:
+            VirtualServerConfig with created server details
+
+        Raises:
+            requests.HTTPError: If creation fails (400 invalid, 409 conflict)
+        """
+        logger.info(f"Creating virtual server: {request.path}")
+        logger.debug(f"Virtual server config:\n{json.dumps(request.model_dump(), indent=2)}")
+
+        response = self._make_request(
+            method="POST",
+            endpoint="/api/virtual-servers",
+            data=request.model_dump()
+        )
+
+        result = response.json()
+        logger.info(f"Virtual server created: {result.get('path')}")
+        return VirtualServerConfig(**result)
+
+
+    def list_virtual_servers(
+        self,
+        enabled_only: bool = False,
+        tag: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0
+    ) -> VirtualServerListResponse:
+        """
+        List virtual MCP servers.
+
+        Args:
+            enabled_only: If True, only return enabled servers
+            tag: Filter by tag
+            limit: Maximum number of results
+            offset: Pagination offset
+
+        Returns:
+            VirtualServerListResponse with list of servers
+        """
+        params = {
+            "limit": limit,
+            "offset": offset
+        }
+        if enabled_only:
+            params["enabled_only"] = "true"
+        if tag:
+            params["tag"] = tag
+
+        logger.info(f"Listing virtual servers (enabled_only={enabled_only}, tag={tag})")
+
+        response = self._make_request(
+            method="GET",
+            endpoint="/api/virtual-servers",
+            params=params
+        )
+
+        result = response.json()
+        logger.info(f"Found {result.get('total', 0)} virtual servers")
+        return VirtualServerListResponse(**result)
+
+
+    def get_virtual_server(
+        self,
+        path: str
+    ) -> VirtualServerConfig:
+        """
+        Get details of a virtual MCP server.
+
+        Args:
+            path: Virtual server path (e.g., /virtual/dev-tools)
+
+        Returns:
+            VirtualServerConfig with server details
+
+        Raises:
+            requests.HTTPError: If server not found (404)
+        """
+        api_path = path if path.startswith("/") else f"/{path}"
+        logger.info(f"Getting virtual server: {api_path}")
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/virtual-servers{api_path}"
+        )
+
+        result = response.json()
+        logger.info(f"Virtual server: {result.get('server_name')}")
+        return VirtualServerConfig(**result)
+
+
+    def update_virtual_server(
+        self,
+        path: str,
+        request: VirtualServerCreateRequest
+    ) -> VirtualServerConfig:
+        """
+        Update an existing virtual MCP server.
+
+        Args:
+            path: Virtual server path
+            request: Updated configuration
+
+        Returns:
+            VirtualServerConfig with updated server details
+
+        Raises:
+            requests.HTTPError: If server not found (404) or invalid (400)
+        """
+        api_path = path if path.startswith("/") else f"/{path}"
+        logger.info(f"Updating virtual server: {api_path}")
+        logger.debug(f"Updated config:\n{json.dumps(request.model_dump(), indent=2)}")
+
+        response = self._make_request(
+            method="PUT",
+            endpoint=f"/api/virtual-servers{api_path}",
+            data=request.model_dump()
+        )
+
+        result = response.json()
+        logger.info(f"Virtual server updated: {result.get('path')}")
+        return VirtualServerConfig(**result)
+
+
+    def delete_virtual_server(
+        self,
+        path: str
+    ) -> VirtualServerDeleteResponse:
+        """
+        Delete a virtual MCP server.
+
+        Args:
+            path: Virtual server path
+
+        Returns:
+            VirtualServerDeleteResponse with confirmation
+
+        Raises:
+            requests.HTTPError: If server not found (404)
+        """
+        api_path = path if path.startswith("/") else f"/{path}"
+        logger.info(f"Deleting virtual server: {api_path}")
+
+        response = self._make_request(
+            method="DELETE",
+            endpoint=f"/api/virtual-servers{api_path}"
+        )
+
+        result = response.json()
+        logger.info(f"Virtual server deleted: {api_path}")
+        return VirtualServerDeleteResponse(**result)
+
+
+    def toggle_virtual_server(
+        self,
+        path: str,
+        enable: bool
+    ) -> VirtualServerToggleResponse:
+        """
+        Enable or disable a virtual MCP server.
+
+        Args:
+            path: Virtual server path
+            enable: True to enable, False to disable
+
+        Returns:
+            VirtualServerToggleResponse with new state
+
+        Raises:
+            requests.HTTPError: If server not found (404)
+        """
+        api_path = path if path.startswith("/") else f"/{path}"
+        action = "enable" if enable else "disable"
+        logger.info(f"Toggling virtual server {api_path}: {action}")
+
+        response = self._make_request(
+            method="POST",
+            endpoint=f"/api/virtual-servers{api_path}/{action}"
+        )
+
+        result = response.json()
+        logger.info(f"Virtual server {action}d: {result.get('is_enabled')}")
+        return VirtualServerToggleResponse(**result)
+
+
+    def rate_virtual_server(
+        self,
+        path: str,
+        rating: int
+    ) -> Dict[str, Any]:
+        """
+        Rate a virtual MCP server (1-5 stars).
+
+        Args:
+            path: Virtual server path
+            rating: Rating value (1-5)
+
+        Returns:
+            Rating response with average rating
+
+        Raises:
+            requests.HTTPError: If server not found (404) or invalid rating (400)
+        """
+        if not 1 <= rating <= 5:
+            raise ValueError("Rating must be between 1 and 5")
+
+        api_path = path if path.startswith("/") else f"/{path}"
+        logger.info(f"Rating virtual server {api_path}: {rating} stars")
+
+        response = self._make_request(
+            method="POST",
+            endpoint=f"/api/virtual-servers{api_path}/rate",
+            data={"rating": rating}
+        )
+
+        result = response.json()
+        logger.info(f"Virtual server rated: avg={result.get('average_rating')}")
+        return result
+
+
+    def get_virtual_server_rating(
+        self,
+        path: str
+    ) -> Dict[str, Any]:
+        """
+        Get rating information for a virtual MCP server.
+
+        Args:
+            path: Virtual server path
+
+        Returns:
+            Dict with rating details (num_stars, rating_count, etc.)
+
+        Raises:
+            requests.HTTPError: If server not found (404)
+        """
+        api_path = path if path.startswith("/") else f"/{path}"
+        logger.info(f"Getting rating for virtual server: {api_path}")
+
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/api/virtual-servers{api_path}/rating"
+        )
+
+        result = response.json()
+        logger.info(f"Virtual server rating: {result.get('num_stars')} stars")
         return result
