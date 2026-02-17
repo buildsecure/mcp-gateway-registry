@@ -19,6 +19,8 @@
 ## Quick Start
 TODO
 
+commands
+
 ## What is MCP Gateway & Registry?
 
 The **MCP Gateway & Registry** is a unified, enterprise-ready platform that centralizes access to both MCP Servers and AI Agents using the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/introduction). It serves three core functions:
