@@ -16,6 +16,8 @@
 </div>
 
 ---
+## Quick Start
+TODO
 
 ## What is MCP Gateway & Registry?
 
