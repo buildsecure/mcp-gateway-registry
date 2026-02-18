@@ -18,6 +18,8 @@
 ---
 ## Quick Start
 TODO
+1.
+2.
 
 ## What is MCP Gateway & Registry?
 
